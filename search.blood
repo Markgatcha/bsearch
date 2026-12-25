@@ -1,0 +1,537 @@
+namespace bsearch
+
+/// Maximum number of terms a prefix or fuzzy query expands to per segment.
+pub const MAX_EXPAND: u64 = 128
+
+fn field_index(fields: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn avgdl_for(idx: Index, fid_opt: Option<u64>) -> f64 {
+    if fid_opt is .Some(fid) {
+        let ft: u64 = 0
+        let fd: u64 = 0
+        for s in idx.segments {
+            ft += s.field_tokens[fid]
+            fd += s.field_docs[fid]
+        }
+        if fd == 0 {
+            return 0.0
+        }
+        ft.to_f64() / fd.to_f64()
+    } else {
+        let n: u64 = idx.doc_count()
+        if n == 0 {
+            return 0.0
+        }
+        let tt: u64 = 0
+        for s in idx.segments {
+            tt += s.info.tokens
+        }
+        tt.to_f64() / n.to_f64()
+    }
+}
+
+fn doc_len(s: SegmentReader, doc_local: u64, fid_opt: Option<u64>) -> u64 {
+    if fid_opt is .Some(fid) {
+        s.meta[doc_local].field_len(fid.to_u32()).to_u64()
+    } else {
+        s.meta[doc_local].total_len.to_u64()
+    }
+}
+
+fn all_docs(idx: Index) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for d in 0..idx.doc_count() {
+        out.push(Hit { doc: d, score: 0.0 })
+    }
+    out
+}
+
+fn eval_term(idx: Index, field: str, term: str) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let fid_opt: Option<u64> = if field.is_empty() { .None } else { field_index(idx.manifest.fields, field) }
+    let n_docs: u64 = idx.doc_count()
+    if n_docs == 0 {
+        return hits
+    }
+    let avgdl: f64 = avgdl_for(idx, fid_opt)
+    if avgdl <= 0.0 {
+        return hits
+    }
+    let bm = Bm25 { k1: idx.manifest.k1, b: idx.manifest.b }
+    for s in idx.segments {
+        let ti_opt = find_term(s.terms, term)
+        if ti_opt is .Some(ti) {
+            let off: u64 = s.terms[ti].off
+            let len: u64 = s.terms[ti].len
+            let df_total: u64 = s.terms[ti].df.to_u64()
+            let keep_pos: bool = fid_opt is .Some(_)
+            let ps = decode_postings(s.post[off..off + len], keep_pos) ?? []
+            let df: u64 = if fid_opt is .Some(fid) {
+                let c: u64 = 0
+                for p in ps {
+                    for o in p.occ {
+                        if o.field.to_u64() == fid {
+                            c += 1
+                            break
+                        }
+                    }
+                }
+                c
+            } else {
+                df_total
+            }
+            if df > 0 {
+                for p in ps {
+                    let tf: u64 = if fid_opt is .Some(fid) {
+                        let c: u64 = 0
+                        for o in p.occ {
+                            if o.field.to_u64() == fid {
+                                c += 1
+                            }
+                        }
+                        c
+                    } else {
+                        p.tf.to_u64()
+                    }
+                    if tf > 0 {
+                        let dl: u64 = doc_len(s, p.doc.to_u64(), fid_opt)
+                        let score = bm25_score(bm, tf.to_f64(), df, dl.to_f64(), avgdl, n_docs)
+                        hits.push(Hit { doc: s.info.base + p.doc.to_u64(), score })
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
+fn has_occ(occ: Vec<Occ>, field: u32, pos: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = occ.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let o = occ[mid]
+        if o.field < field || (o.field == field && o.pos < pos) {
+            lo = mid + 1
+        } else if o.field == field && o.pos == pos {
+            return true
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+fn phrase_count(occs: Vec<Vec<Occ>>, fid_opt: Option<u64>) -> u32 {
+    let count: u32 = 0
+    let k: u64 = occs.len()
+    let first = occs[0]
+    for i in 0..first.len() {
+        let o = first[i]
+        if fid_opt is .Some(fid) && o.field.to_u64() != fid {
+            continue
+        }
+        let ok: bool = true
+        for j in 1..k {
+            let want: u32 = o.pos + j.to_u32()
+            if !has_occ(occs[j], o.field, want) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            count += 1
+        }
+    }
+    count
+}
+
+fn eval_phrase(idx: Index, field: str, terms: Vec<str>) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    if terms.len() == 0 {
+        return hits
+    }
+    if terms.len() == 1 {
+        return eval_term(idx, field, terms[0])
+    }
+    let fid_opt: Option<u64> = if field.is_empty() { .None } else { field_index(idx.manifest.fields, field) }
+    let n_docs: u64 = idx.doc_count()
+    if n_docs == 0 {
+        return hits
+    }
+    let avgdl: f64 = avgdl_for(idx, fid_opt)
+    if avgdl <= 0.0 {
+        return hits
+    }
+    let bm = Bm25 { k1: idx.manifest.k1, b: idx.manifest.b }
+    for s in idx.segments {
+        let lists: Vec<Vec<Posting>> = []
+        let ok: bool = true
+        for t in terms {
+            let ti_opt = find_term(s.terms, t)
+            if ti_opt is .Some(ti) {
+                let off: u64 = s.terms[ti].off
+                let len: u64 = s.terms[ti].len
+                let ps = decode_postings(s.post[off..off + len], true) ?? []
+                lists.push(ps)
+            } else {
+                ok = false
+                break
+            }
+        }
+        if !ok {
+            continue
+        }
+        let ptrs: Vec<u64> = Vec.filled(lists.len(), 0)
+        let matches: Vec<(u64, u32)> = []
+        let i0: u64 = 0
+        while i0 < lists[0].len() {
+            let doc: u32 = lists[0][i0].doc
+            let all_match: bool = true
+            for k in 1..lists.len() {
+                while ptrs[k] < lists[k].len() && lists[k][ptrs[k]].doc < doc {
+                    ptrs[k] += 1
+                }
+                if ptrs[k] >= lists[k].len() || lists[k][ptrs[k]].doc != doc {
+                    all_match = false
+                    break
+                }
+            }
+            if all_match {
+                let occs: Vec<Vec<Occ>> = []
+                occs.push(lists[0][i0].occ.clone())
+                for k in 1..lists.len() {
+                    occs.push(lists[k][ptrs[k]].occ.clone())
+                }
+                let tf: u32 = phrase_count(occs, fid_opt)
+                if tf > 0 {
+                    matches.push((doc.to_u64(), tf))
+                }
+            }
+            i0 += 1
+        }
+        let df: u64 = matches.len()
+        if df > 0 {
+            for m in matches {
+                let doc_local: u64 = m.0
+                let tf: u32 = m.1
+                let dl: u64 = doc_len(s, doc_local, fid_opt)
+                let score = bm25_score(bm, tf.to_f64(), df, dl.to_f64(), avgdl, n_docs)
+                hits.push(Hit { doc: s.info.base + doc_local, score })
+            }
+        }
+    }
+    hits
+}
+
+fn to_cps(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        out.push(cp)
+        i += d.len
+    }
+    out
+}
+
+/// Levenshtein edit distance over Unicode scalars, stopping early once the
+/// distance is known to exceed `max_d` (returns `max_d + 1` then).
+pub fn edit_distance(a: str, b: str, max_d: u32) -> u32 {
+    let ca = to_cps(a)
+    let cb = to_cps(b)
+    let n: u64 = ca.len()
+    let m: u64 = cb.len()
+    let md: u64 = max_d.to_u64()
+    let diff: u64 = if n > m { n - m } else { m - n }
+    if diff > md {
+        return max_d + 1
+    }
+    if n == 0 {
+        return m.to_u32()
+    }
+    if m == 0 {
+        return n.to_u32()
+    }
+    let prev: Vec<u32> = []
+    let cur: Vec<u32> = []
+    for j in 0..=m {
+        prev.push(j.to_u32())
+    }
+    for i in 1..=n {
+        cur.clear()
+        cur.push(i.to_u32())
+        let row_min: u32 = i.to_u32()
+        for j in 1..=m {
+            let cost: u32 = if ca[i - 1] == cb[j - 1] { 0 } else { 1 }
+            let del: u32 = prev[j] + 1
+            let ins: u32 = cur[j - 1] + 1
+            let sub: u32 = prev[j - 1] + cost
+            let v: u32 = std.num.min(std.num.min(del, ins), sub)
+            cur.push(v)
+            if v < row_min {
+                row_min = v
+            }
+        }
+        if row_min > max_d {
+            return max_d + 1
+        }
+        let old_prev: Vec<u32> = prev.clone()
+        prev = cur.clone()
+        cur = old_prev
+    }
+    prev[m]
+}
+
+fn eval_expand(idx: Index, field: str, text: str, distance: u32, is_prefix: bool) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let fid_opt: Option<u64> = if field.is_empty() { .None } else { field_index(idx.manifest.fields, field) }
+    let n_docs: u64 = idx.doc_count()
+    if n_docs == 0 {
+        return hits
+    }
+    let avgdl: f64 = avgdl_for(idx, fid_opt)
+    if avgdl <= 0.0 {
+        return hits
+    }
+    let bm = Bm25 { k1: idx.manifest.k1, b: idx.manifest.b }
+    for s in idx.segments {
+        let cands: Vec<u64> = []
+        if is_prefix {
+            let i: u64 = lower_bound(s.terms, text)
+            while i < s.terms.len() && cands.len() < MAX_EXPAND {
+                if !s.terms[i].term.starts_with(text) {
+                    break
+                }
+                cands.push(i)
+                i += 1
+            }
+        } else {
+            let qlen: u64 = to_cps(text).len()
+            let b0: Vec<u64> = []
+            let b1: Vec<u64> = []
+            let b2: Vec<u64> = []
+            for i in 0..s.terms.len() {
+                let t = s.terms[i].term
+                let tl: u64 = to_cps(t).len()
+                let md: u64 = distance.to_u64()
+                if tl + md < qlen || qlen + md < tl {
+                    continue
+                }
+                let d: u32 = edit_distance(text, t, distance)
+                if d == 0 {
+                    b0.push(i)
+                } else if d == 1 {
+                    b1.push(i)
+                } else if d == 2 && distance >= 2 {
+                    b2.push(i)
+                }
+            }
+            for i in b0 {
+                if cands.len() < MAX_EXPAND {
+                    cands.push(i)
+                }
+            }
+            for i in b1 {
+                if cands.len() < MAX_EXPAND {
+                    cands.push(i)
+                }
+            }
+            for i in b2 {
+                if cands.len() < MAX_EXPAND {
+                    cands.push(i)
+                }
+            }
+        }
+        if cands.is_empty() {
+            continue
+        }
+        let tf_map: Map<u64, u64> = Map.new()
+        for ci in cands {
+            let off: u64 = s.terms[ci].off
+            let len: u64 = s.terms[ci].len
+            let keep_pos: bool = fid_opt is .Some(_)
+            let ps = decode_postings(s.post[off..off + len], keep_pos) ?? []
+            for p in ps {
+                let tf: u64 = if fid_opt is .Some(fid) {
+                    let c: u64 = 0
+                    for o in p.occ {
+                        if o.field.to_u64() == fid {
+                            c += 1
+                        }
+                    }
+                    c
+                } else {
+                    p.tf.to_u64()
+                }
+                if tf > 0 {
+                    let prev: u64 = tf_map.lookup(p.doc.to_u64()) ?? 0
+                    tf_map.insert(p.doc.to_u64(), prev + tf)
+                }
+            }
+        }
+        let df: u64 = tf_map.len()
+        if df > 0 {
+            let entries: Vec<(u64, u64)> = tf_map.into_entries()
+            for e in entries {
+                let doc_local: u64 = e.0
+                let tf: u64 = e.1
+                let dl: u64 = doc_len(s, doc_local, fid_opt)
+                let score = bm25_score(bm, tf.to_f64(), df, dl.to_f64(), avgdl, n_docs)
+                hits.push(Hit { doc: s.info.base + doc_local, score })
+            }
+        }
+    }
+    hits.sort_by { a, b => a.doc.cmp(b.doc) }
+    hits
+}
+
+fn intersect_hits(a: Vec<Hit>, b: Vec<Hit>) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i].doc == b[j].doc {
+            out.push(Hit { doc: a[i].doc, score: a[i].score + b[j].score })
+            i += 1
+            j += 1
+        } else if a[i].doc < b[j].doc {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+fn subtract_hits(a: Vec<Hit>, b: Vec<Hit>) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let j: u64 = 0
+    for i in 0..a.len() {
+        let d: u64 = a[i].doc
+        while j < b.len() && b[j].doc < d {
+            j += 1
+        }
+        if j < b.len() && b[j].doc == d {
+            continue
+        }
+        out.push(a[i])
+    }
+    out
+}
+
+fn union_hits(a: Vec<Hit>, b: Vec<Hit>) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i].doc == b[j].doc {
+            out.push(Hit { doc: a[i].doc, score: a[i].score + b[j].score })
+            i += 1
+            j += 1
+        } else if a[i].doc < b[j].doc {
+            out.push(a[i])
+            i += 1
+        } else {
+            out.push(b[j])
+            j += 1
+        }
+    }
+    while i < a.len() {
+        out.push(a[i])
+        i += 1
+    }
+    while j < b.len() {
+        out.push(b[j])
+        j += 1
+    }
+    out
+}
+
+fn eval_and(idx: Index, move items: Vec<Query>) -> Vec<Hit> {
+    let pos_lists: Vec<Vec<Hit>> = []
+    let neg_lists: Vec<Vec<Hit>> = []
+    for it in move items {
+        match it {
+            .Not { inner } => neg_lists.push(eval_query(idx, inner.get())),
+            other => pos_lists.push(eval_query(idx, move other)),
+        }
+    }
+    let acc: Vec<Hit> = if pos_lists.len() == 0 { all_docs(idx) } else { pos_lists[0].clone() }
+    for k in 1..pos_lists.len() {
+        acc = intersect_hits(acc, pos_lists[k])
+    }
+    for nl in neg_lists {
+        acc = subtract_hits(acc, nl)
+    }
+    acc
+}
+
+fn eval_or(idx: Index, move items: Vec<Query>) -> Vec<Hit> {
+    let acc: Vec<Hit> = []
+    for it in move items {
+        let h = eval_query(idx, move it)
+        acc = union_hits(acc, h)
+    }
+    acc
+}
+
+/// Evaluate a parsed query to hits sorted by document id.
+pub fn eval_query(idx: Index, move q: Query) -> Vec<Hit> {
+    match move q {
+        .All => all_docs(idx),
+        .Term { field, text } => eval_term(idx, field, text),
+        .Phrase { field, terms } => eval_phrase(idx, field, terms),
+        .Prefix { field, prefix } => eval_expand(idx, field, prefix, 0, true),
+        .Fuzzy { field, text, distance } => eval_expand(idx, field, text, distance, false),
+        .And { items } => eval_and(idx, move items),
+        .Or { items } => eval_or(idx, move items),
+        .Not { inner } => {
+            let sub = eval_query(idx, inner.get())
+            let out: Vec<Hit> = []
+            let j: u64 = 0
+            for d in 0..idx.doc_count() {
+                while j < sub.len() && sub[j].doc < d {
+                    j += 1
+                }
+                if j < sub.len() && sub[j].doc == d {
+                    continue
+                }
+                out.push(Hit { doc: d, score: 0.0 })
+            }
+            out
+        },
+    }
+}
+
+/// Parse and evaluate `query_text` against `idx`, returning the requested page
+/// ranked by BM25 score (ties broken by document id).
+pub fn search_index(idx: Index, query_text: str, opts: SearchOptions) -> SearchResult fails { Error } {
+    let q = parse_query(query_text, idx.manifest.fields)?
+    let hits = eval_query(idx, q)
+    hits.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            a.doc.cmp(b.doc)
+        }
+    }
+    let total: u64 = hits.len()
+    let start: u64 = if opts.offset < total { opts.offset } else { total }
+    let end: u64 = if start + opts.limit < total { start + opts.limit } else { total }
+    let page: Vec<Hit> = []
+    for i in start..end {
+        page.push(hits[i])
+    }
+    SearchResult { hits: page, total }
+}

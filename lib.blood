@@ -1,0 +1,77 @@
+namespace bsearch
+
+pub const VERSION: str = "0.1.0"
+
+/// A search or index error. `message` is a human-readable one-line description.
+pub struct Error {
+    pub message: str,
+}
+
+pub fn Error.format(e: Error) -> str {
+    e.message.clone()
+}
+
+/// A named text field of a document.
+pub struct FieldText {
+    pub name: str,
+    pub value: str,
+}
+
+/// BM25 parameters and index settings.
+@derive(Copy)
+pub struct IndexConfig {
+    pub k1: f64 = 1.2,
+    pub b: f64 = 0.75,
+}
+
+/// One ranked result: global document id and BM25 score.
+@derive(Copy)
+pub struct Hit {
+    pub doc: u64,
+    pub score: f64,
+}
+
+/// Paging options for `search`.
+@derive(Copy)
+pub struct SearchOptions {
+    pub limit: u64 = 10,
+    pub offset: u64 = 0,
+}
+
+/// Result of a search: the requested page and the total match count.
+pub struct SearchResult {
+    pub hits: Vec<Hit>,
+    pub total: u64,
+}
+
+/// Summary returned by `info`.
+pub struct IndexInfo {
+    pub docs: u64,
+    pub segments: u64,
+    pub terms: u64,
+    pub tokens: u64,
+    pub size_bytes: u64,
+    pub k1: f64,
+    pub b: f64,
+    pub fields: Vec<str>,
+}
+
+/// Create a fresh index at `dir`, replacing any existing index there.
+pub fn create(dir: str, config: IndexConfig) -> IndexWriter needs { std.sys.Fs } fails { Error } {
+    IndexWriter.create(dir, config)?
+}
+
+/// Open an existing index at `dir`.
+pub fn open(dir: str) -> Index needs { std.sys.Fs } fails { Error } {
+    Index.open(dir)?
+}
+
+/// Run a query against `idx`.
+pub fn search(idx: Index, query: str, opts: SearchOptions) -> SearchResult fails { Error } {
+    search_index(idx, query, opts)?
+}
+
+/// Summarize `idx` for `info`.
+pub fn info(idx: Index) -> IndexInfo needs { std.sys.Fs } {
+    idx.info()
+}

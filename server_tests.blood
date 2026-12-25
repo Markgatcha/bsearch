@@ -1,0 +1,128 @@
+namespace bsearch
+
+fn body_text(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone(),
+        _ => "",
+    }
+}
+
+fn post_json(path: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, path, "Content-Type: application/json\r\n", body)
+}
+
+test "http api: health, indexes, documents, search, delete" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, BsearchApp(move "/srv") } {
+        let r = http.call(.Get, "/health")
+        assert r.status == 200
+        assert body_text(r) == "{\"status\":\"available\"}"
+
+        let r0 = http.call(.Get, "/indexes")
+        assert r0.status == 200
+        assert body_text(r0).contains("\"total\":0")
+
+        let docs = "[{\"id\":1,\"title\":\"Rust Programming\",\"body\":\"Rust is a systems programming language focused on safety and speed.\",\"tags\":[\"rust\",\"systems\"],\"author\":{\"name\":\"Ada\"}},{\"id\":2,\"title\":\"Blood Language\",\"body\":\"Blood is a systems language that compiles to native code.\",\"tags\":[\"blood\"],\"author\":{\"name\":\"Grace\"}},{\"id\":3,\"title\":\"Search Engines\",\"body\":\"A search engine uses an inverted index and BM25 ranking. Rust powers some.\",\"tags\":[\"search\"],\"author\":{\"name\":\"Ada\"}}]"
+        let r1 = post_json("/indexes/wiki/documents", docs)
+        assert r1.status == 202
+        let b1 = body_text(r1)
+        assert b1.contains("\"indexUid\":\"wiki\"")
+        assert b1.contains("\"status\":\"succeeded\"")
+        assert b1.contains("\"receivedDocuments\":3")
+        assert b1.contains("\"taskUid\":1")
+
+        let r2 = http.call(.Get, "/indexes")
+        assert r2.status == 200
+        let b2 = body_text(r2)
+        assert b2.contains("\"uid\":\"wiki\"")
+        assert b2.contains("\"documents\":3")
+        assert b2.contains("\"total\":1")
+
+        let r3 = http.call(.Get, "/indexes/wiki")
+        assert r3.status == 200
+        assert body_text(r3).contains("\"primaryKey\":\"id\"")
+
+        let r4 = post_json("/indexes/wiki/search", "{\"q\":\"rust\",\"limit\":5}")
+        assert r4.status == 200
+        let b4 = body_text(r4)
+        assert b4.contains("\"estimatedTotalHits\":2")
+        assert b4.contains("\"_score\":")
+        assert b4.contains("\"id\":1")
+        assert b4.contains("\"query\":\"rust\"")
+        assert b4.contains("\"limit\":5")
+
+        let r5 = post_json("/indexes/wiki/search", "{\"q\":\"\\\"systems language\\\"\"}")
+        assert r5.status == 200
+        let b5 = body_text(r5)
+        assert b5.contains("\"estimatedTotalHits\":1")
+        assert b5.contains("\"id\":2")
+
+        let r6 = post_json("/indexes/wiki/search", "{\"q\":\"author.name:ada\",\"limit\":1,\"offset\":1}")
+        assert r6.status == 200
+        let b6 = body_text(r6)
+        assert b6.contains("\"estimatedTotalHits\":2")
+        assert b6.contains("\"id\":3")
+        assert b6.contains("\"offset\":1")
+
+        let r7 = post_json("/indexes/wiki/search", "{}")
+        assert r7.status == 200
+        assert body_text(r7).contains("\"estimatedTotalHits\":3")
+
+        let r8 = post_json("/indexes/wiki/search", "{\"q\":\"\\\"unterminated\"}")
+        assert r8.status == 400
+        assert body_text(r8).contains("\"code\":\"invalid_search_query\"")
+
+        let r9 = post_json("/indexes/nope/search", "{\"q\":\"x\"}")
+        assert r9.status == 404
+        assert body_text(r9).contains("\"code\":\"index_not_found\"")
+
+        let r10 = post_json("/indexes/wiki/search", "{not json")
+        assert r10.status == 400
+        assert body_text(r10).contains("\"code\":\"malformed_payload\"")
+
+        let r11 = post_json("/indexes/wiki/documents", "[{\"title\":\"no id\"}]")
+        assert r11.status == 400
+        assert body_text(r11).contains("\"code\":\"invalid_document\"")
+
+        let r12 = post_json("/indexes/wiki/documents", "{\"id\":4,\"title\":\"Single Object\",\"body\":\"A single document object is accepted too.\"}")
+        assert r12.status == 202
+        assert body_text(r12).contains("\"receivedDocuments\":1")
+
+        let r13 = post_json("/indexes/wiki/search", "{\"q\":\"single\"}")
+        assert r13.status == 200
+        assert body_text(r13).contains("\"id\":4")
+
+        let r14 = http.call(.Get, "/indexes/bad!uid")
+        assert r14.status == 400
+        assert body_text(r14).contains("\"code\":\"invalid_index_uid\"")
+
+        let r15 = http.call(.Get, "/nope")
+        assert r15.status == 404
+
+        let r16 = http.call(.Delete, "/indexes/wiki")
+        assert r16.status == 202
+        assert body_text(r16).contains("\"type\":\"indexDeletion\"")
+
+        let r17 = http.call(.Get, "/indexes")
+        assert body_text(r17).contains("\"total\":0")
+
+        let r18 = http.call(.Delete, "/indexes/wiki")
+        assert r18.status == 404
+        assert body_text(r18).contains("\"code\":\"index_not_found\"")
+    }
+}
+
+test "http api: default index at the data directory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, BsearchApp(move "/data") } {
+        let w = IndexWriter.create("/data", IndexConfig {})?
+        let _ = w.add_fields([FieldText { name: "title", value: "Default Doc" }, FieldText { name: "body", value: "alpha beta gamma" }])
+        let _ = w.commit()?
+        let r = http.call(.Get, "/indexes")
+        assert r.status == 200
+        assert body_text(r).contains("\"uid\":\"default\"")
+        let r2 = post_json("/indexes/default/search", "{\"q\":\"alpha\"}")
+        assert r2.status == 200
+        assert body_text(r2).contains("\"estimatedTotalHits\":1")
+        let r3 = http.call(.Delete, "/indexes/default")
+        assert r3.status == 400
+    }
+}

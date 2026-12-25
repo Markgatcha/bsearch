@@ -1,0 +1,336 @@
+namespace bsearch
+
+/// Server state shared by every request: the data directory, the task counter and
+/// a cache of opened indexes keyed by index uid.
+pub struct ServerState {
+    pub base_dir: str,
+    pub next_task: u64,
+    pub indexes: Map<str, Index>,
+}
+
+fn err_json(status: u16, code: str, message: str) -> http.Response {
+    let o = std.json.object()
+    o.push("message", .Str { value: message.clone() })
+    o.push("code", .Str { value: code.clone() })
+    o.push("type", .Str { value: "invalid_request" })
+    o.push("link", .Str { value: "" })
+    http.Response.json(status, o.finish())
+}
+
+fn valid_uid(uid: str) -> bool {
+    if uid.is_empty() || uid.len() > 64 {
+        return false
+    }
+    for i in 0..uid.len() {
+        let b: u8 = uid.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn index_dir(base: str, uid: str) -> str {
+    if uid == "default" {
+        base.clone()
+    } else {
+        std.path.join(base, uid)
+    }
+}
+
+fn index_exists(dir: str) -> bool needs { std.sys.Fs } {
+    let mpath = std.path.join(dir, MANIFEST_FILE)
+    std.sys.Fs.exists(mpath) catch { std.sys.IoError { .. } => false }
+}
+
+fn index_summary(uid: str, idx: Index) -> std.json.Value {
+    let fields: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for f in idx.manifest.fields {
+        fields.push(.Str { value: f.clone() })
+    }
+    let o = std.json.object()
+    o.push("uid", .Str { value: uid.clone() })
+    o.push("primaryKey", .Str { value: "id" })
+    o.push("documents", std.json.Value.from_u64(idx.doc_count()))
+    o.push("fields", .List { items: fields })
+    o.finish()
+}
+
+fn load_index(mut st: ServerState, uid: str) -> Option<Index> needs { std.sys.Fs } {
+    if st.indexes.lookup(uid) is .Some(idx) {
+        return .Some(idx)
+    }
+    let dir = index_dir(st.base_dir, uid)
+    if !index_exists(dir) {
+        return .None
+    }
+    let idx_opt: Option<Index> = try { .Some(Index.open(dir)?) } catch { Error { .. } => .None }
+    if idx_opt is .Some(idx) {
+        st.indexes.insert(uid.clone(), idx.clone())
+        return .Some(idx)
+    }
+    .None
+}
+
+fn with_score(move doc: std.json.Value, score: f64) -> std.json.Value {
+    match move doc {
+        .Object { keys, values } => {
+            std.buf.push(mut keys, "_score")
+            std.buf.push(mut values, std.json.Value.from_f64(score))
+            .Object { keys, values }
+        },
+        other => other,
+    }
+}
+
+fn handle_list(mut st: ServerState) -> http.Response needs { std.sys.Fs } {
+    let results: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let total: u64 = 0
+    let entries = std.sys.Fs.list(st.base_dir) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if e.kind is .Dir {
+            let uid = e.name
+            if valid_uid(uid) {
+                let dir = index_dir(st.base_dir, uid)
+                if index_exists(dir) {
+                    let idx_opt: Option<Index> = try { .Some(Index.open(dir)?) } catch { Error { .. } => .None }
+                    if idx_opt is .Some(idx) {
+                        results.push(index_summary(uid, idx))
+                        total += 1
+                    }
+                }
+            }
+        }
+    }
+    if index_exists(st.base_dir) {
+        let idx_opt: Option<Index> = try { .Some(Index.open(st.base_dir)?) } catch { Error { .. } => .None }
+        if idx_opt is .Some(idx) {
+            results.push(index_summary("default", idx))
+            total += 1
+        }
+    }
+    let o = std.json.object()
+    o.push("results", .List { items: results })
+    o.push("offset", std.json.Value.from_u64(0))
+    o.push("limit", std.json.Value.from_u64(20))
+    o.push("total", std.json.Value.from_u64(total))
+    http.Response.json(200, o.finish())
+}
+
+fn handle_get(mut st: ServerState, uid: str) -> http.Response needs { std.sys.Fs } {
+    let idx_opt = load_index(mut st, uid)
+    if idx_opt is .Some(idx) {
+        return http.Response.json(200, index_summary(uid, idx))
+    }
+    err_json(404, "index_not_found", "Index `$uid` not found.")
+}
+
+fn handle_add(mut st: ServerState, uid: str, docs: Vec<std.json.Value>) -> http.Response needs { std.sys.Fs } {
+    let dir = index_dir(st.base_dir, uid)
+    let w = IndexWriter.open(dir, IndexConfig {}) catch {
+        Error { message } => return err_json(500, "internal", message),
+    }
+    let n: u64 = 0
+    for d in docs {
+        let _ = w.add_json(d) catch {
+            Error { message } => return err_json(400, "invalid_document", message),
+        }
+        n += 1
+    }
+    let _ = w.commit() catch {
+        Error { message } => return err_json(500, "internal", message),
+    }
+    let _ = st.indexes.remove(uid.clone())
+    let task = st.next_task
+    st.next_task += 1
+    let o = std.json.object()
+    o.push("taskUid", std.json.Value.from_u64(task))
+    o.push("indexUid", .Str { value: uid.clone() })
+    o.push("status", .Str { value: "succeeded" })
+    o.push("type", .Str { value: "documentAdditionOrUpdate" })
+    let details = std.json.object()
+    details.push("receivedDocuments", std.json.Value.from_u64(n))
+    details.push("indexedDocuments", std.json.Value.from_u64(n))
+    o.push("details", details.finish())
+    http.Response.json(202, o.finish())
+}
+
+fn handle_search(mut st: ServerState, uid: str, q: str, limit: u64, offset: u64) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !st.indexes.contains(uid) {
+        let dir = index_dir(st.base_dir, uid)
+        if !index_exists(dir) {
+            return err_json(404, "index_not_found", "Index `$uid` not found.")
+        }
+        let idx_opt: Option<Index> = try { .Some(Index.open(dir)?) } catch { Error { .. } => .None }
+        if idx_opt is .Some(idx) {
+            st.indexes.insert(uid.clone(), idx)
+        } else {
+            return err_json(500, "internal", "cannot open index '$uid'")
+        }
+    }
+    let idx_view = st.indexes.get_view(uid) ?? return err_json(404, "index_not_found", "Index `$uid` not found.")
+    let timer = std.time.Timer.start()
+    let res = search_index(idx_view, q, SearchOptions { limit, offset }) catch {
+        Error { message } => return err_json(400, "invalid_search_query", message),
+    }
+    let ms: u64 = timer.elapsed_ns() / 1_000_000
+    let hits: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for h in res.hits {
+        let doc = idx_view.doc_value(h.doc) ?? .Null
+        hits.push(with_score(move doc, h.score))
+    }
+    let o = std.json.object()
+    o.push("hits", .List { items: hits })
+    o.push("query", .Str { value: q.clone() })
+    o.push("limit", std.json.Value.from_u64(limit))
+    o.push("offset", std.json.Value.from_u64(offset))
+    o.push("estimatedTotalHits", std.json.Value.from_u64(res.total))
+    o.push("processingTimeMs", std.json.Value.from_u64(ms))
+    http.Response.json(200, o.finish())
+}
+
+fn handle_delete(mut st: ServerState, uid: str) -> http.Response needs { std.sys.Fs } {
+    if uid == "default" {
+        return err_json(400, "invalid_index_uid", "the default index (the data directory itself) cannot be deleted")
+    }
+    let dir = index_dir(st.base_dir, uid)
+    if !index_exists(dir) {
+        return err_json(404, "index_not_found", "Index `$uid` not found.")
+    }
+    std.sys.Fs.remove_tree(dir) catch {
+        std.sys.IoError { .. } => return err_json(500, "internal", "cannot delete index '$uid'"),
+    }
+    let _ = st.indexes.remove(uid.clone())
+    let task = st.next_task
+    st.next_task += 1
+    let o = std.json.object()
+    o.push("taskUid", std.json.Value.from_u64(task))
+    o.push("indexUid", .Str { value: uid.clone() })
+    o.push("status", .Str { value: "succeeded" })
+    o.push("type", .Str { value: "indexDeletion" })
+    http.Response.json(202, o.finish())
+}
+
+/// Meilisearch-style HTTP API layer: `/health`, `/indexes`, `/indexes/{uid}`,
+/// `/indexes/{uid}/documents`, `/indexes/{uid}/search` and `DELETE /indexes/{uid}`.
+fn new_server_state(move base_dir: str) -> std.sync.Shared<std.sync.Mutex<ServerState>> {
+    std.sync.Shared.new_mutex<ServerState>(ServerState { base_dir, next_task: 1, indexes: Map.new() })
+}
+
+pub layer BsearchApp(move base_dir: str): http.App needs { std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<ServerState>> = new_server_state(move base_dir)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Get, "/indexes", 1)?
+        b.add(.Get, "/indexes/{uid}", 2)?
+        b.add(.Post, "/indexes/{uid}/documents", 3)?
+        b.add(.Post, "/indexes/{uid}/search", 4)?
+        b.add(.Delete, "/indexes/{uid}", 5)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        let rid: u32 = req.route_id()
+        if rid == 0 {
+            let o = std.json.object()
+            o.push("status", .Str { value: "available" })
+            return http.Response.json(200, o.finish())
+        }
+        if rid == 1 {
+            return std.sync.Shared.with_mutex(state, { mut st => handle_list(mut st) })
+        }
+        let uid: str = req.param(0) ?? ""
+        if !valid_uid(uid) {
+            return err_json(400, "invalid_index_uid", "invalid index uid '$uid'")
+        }
+        if rid == 2 {
+            return std.sync.Shared.with_mutex(state, { mut st => handle_get(mut st, uid) })
+        }
+        if rid == 3 {
+            let body = req.body_bytes()
+            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse_bytes(body)?) } catch { std.json.Bad { .. } => .None }
+            if parsed is .None {
+                return err_json(400, "malformed_payload", "request body is not valid JSON")
+            }
+            let v = parsed ?? return err_json(400, "malformed_payload", "request body is not valid JSON")
+            let docs: Vec<std.json.Value> = []
+            match move v {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        docs.push(items.get(i).clone())
+                    }
+                },
+                other => docs.push(other),
+            }
+            if docs.is_empty() {
+                return err_json(400, "malformed_payload", "document array is empty")
+            }
+            return std.sync.Shared.with_mutex(state, { mut st => handle_add(mut st, uid, docs) })
+        }
+        if rid == 4 {
+            let body = req.body_bytes()
+            let q: str = ""
+            let limit: u64 = 20
+            let offset: u64 = 0
+            if body.len() > 0 {
+                let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse_bytes(body)?) } catch { std.json.Bad { .. } => .None }
+                if parsed is .None {
+                    return err_json(400, "malformed_payload", "request body is not valid JSON")
+                }
+                let v = parsed ?? return err_json(400, "malformed_payload", "request body is not valid JSON")
+                if v is .Object { .. } {
+                    if v.get_view("q") is .Some(qv) {
+                        if qv.as_str() is .Some(qs) {
+                            q = qs
+                        } else {
+                            return err_json(400, "invalid_search_query", "`q` must be a string")
+                        }
+                    }
+                    if v.get_view("limit") is .Some(lv) {
+                        if lv.as_u64() is .Some(ln) {
+                            limit = ln
+                        } else {
+                            return err_json(400, "invalid_search_query", "`limit` must be a non-negative integer")
+                        }
+                    }
+                    if v.get_view("offset") is .Some(ov) {
+                        if ov.as_u64() is .Some(on) {
+                            offset = on
+                        } else {
+                            return err_json(400, "invalid_search_query", "`offset` must be a non-negative integer")
+                        }
+                    }
+                } else {
+                    return err_json(400, "malformed_payload", "search body must be a JSON object")
+                }
+            }
+            if limit > 1000 {
+                limit = 1000
+            }
+            return std.sync.Shared.with_mutex(state, { mut st => handle_search(mut st, uid, q, limit, offset) })
+        }
+        if rid == 5 {
+            return std.sync.Shared.with_mutex(state, { mut st => handle_delete(mut st, uid) })
+        }
+        err_json(404, "not_found", "route not found")
+    }
+}
+
+/// Run the HTTP server on `127.0.0.1:port` with `base_dir` as the data directory.
+pub fn serve_http(move base_dir: str, port: u16) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { BsearchApp(move base_dir) } {
+        std.sys.Stdio.eprintln("bsearch listening on http://127.0.0.1:${port}")
+        let opts = http.ServeOptions { config: http.Config { max_body: 256 * 1024 * 1024 } }
+        try { http.serve_with(port, opts, |_ms: u64| -> http.TickAction { http.TickAction.Continue })? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("bsearch: cannot serve on port ${port}")
+                return 1
+            },
+        }
+        0
+    }
+}

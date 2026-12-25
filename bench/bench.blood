@@ -1,0 +1,126 @@
+namespace bsearch.bench
+
+fn usage() -> str {
+    "usage: bsearch_bench <corpus.jsonl> <queries.json> <index_dir> [limit]\n"
+}
+
+fn fail_msg(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bench: $msg")
+    1
+}
+
+/// bsearch.Index `corpus.jsonl` into `index_dir`, run every query in `queries.json`
+/// and print one JSON line with timings, sizes and memory.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln(usage())
+        return 2
+    }
+    let corpus_path = args[0].clone()
+    let queries_path = args[1].clone()
+    let index_dir = args[2].clone()
+    let limit: u64 = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 10 } else { 10 }
+
+    let t0 = std.time.Timer.start()
+    let corpus = std.sys.Fs.read_text(corpus_path) catch {
+        std.sys.IoError { .. } => return fail_msg("cannot read '$corpus_path'"),
+        std.Malformed { .. } => return fail_msg("corpus is not valid UTF-8"),
+    }
+    let w = bsearch.IndexWriter.create(index_dir, bsearch.IndexConfig {}) catch {
+        bsearch.Error { message } => return fail_msg(message),
+    }
+    let docs: u64 = 0
+    for line in corpus.lines() {
+        if line.is_empty() {
+            continue
+        }
+        let v = std.json.Value.parse(line) catch {
+            std.json.Bad { .. } => return fail_msg("malformed corpus line"),
+        }
+        let _ = w.add_json(v) catch {
+            bsearch.Error { message } => return fail_msg(message),
+        }
+        docs += 1
+    }
+    let _ = w.commit() catch {
+        bsearch.Error { message } => return fail_msg(message),
+    }
+    let index_ns: u64 = t0.elapsed_ns()
+
+    let t1 = std.time.Timer.start()
+    let idx = bsearch.Index.open(index_dir) catch {
+        bsearch.Error { message } => return fail_msg(message),
+    }
+    let open_ns: u64 = t1.elapsed_ns()
+    let inf = idx.info()
+
+    let qtext = std.sys.Fs.read_text(queries_path) catch {
+        std.sys.IoError { .. } => return fail_msg("cannot read '$queries_path'"),
+        std.Malformed { .. } => return fail_msg("queries file is not valid UTF-8"),
+    }
+    let qv = std.json.Value.parse(qtext) catch {
+        std.json.Bad { .. } => return fail_msg("malformed queries file"),
+    }
+    let queries: Vec<str> = []
+    if qv is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i).as_str() is .Some(s) {
+                queries.push(s)
+            }
+        }
+    }
+    let wi: u64 = 0
+    while wi < 20 && wi < queries.len() {
+        let _ = bsearch.search_index(idx, queries[wi], bsearch.SearchOptions { limit }) catch {
+            bsearch.Error { .. } => bsearch.SearchResult { hits: [], total: 0 },
+        }
+        wi += 1
+    }
+    let lat: Vec<u64> = []
+    let hits_total: u64 = 0
+    for q in queries {
+        let tq = std.time.Timer.start()
+        let res = bsearch.search_index(idx, q, bsearch.SearchOptions { limit }) catch {
+            bsearch.Error { .. } => bsearch.SearchResult { hits: [], total: 0 },
+        }
+        let ns: u64 = tq.elapsed_ns()
+        lat.push(ns / 1000)
+        hits_total += res.total
+    }
+    lat.sort_u64()
+    let n: u64 = lat.len()
+    let p50: u64 = if n > 0 { lat[n / 2] } else { 0 }
+    let p95: u64 = if n > 0 { lat[(n * 95) / 100] } else { 0 }
+    let sum: u64 = 0
+    for x in lat {
+        sum += x
+    }
+    let mean: u64 = if n > 0 { sum / n } else { 0 }
+    let maxv: u64 = if n > 0 { lat[n - 1] } else { 0 }
+    let rss: u64 = std.perf.rss_bytes() ?? 0
+    let peak: u64 = std.perf.peak_rss_bytes() ?? 0
+
+    let o = std.json.object()
+    o.push("engine", .Str { value: "bsearch" })
+    o.push("docs", std.json.Value.from_u64(docs))
+    o.push("terms", std.json.Value.from_u64(inf.terms))
+    o.push("tokens", std.json.Value.from_u64(inf.tokens))
+    o.push("indexMs", std.json.Value.from_f64(index_ns.to_f64() / 1_000_000.0))
+    o.push("indexBytes", std.json.Value.from_u64(inf.size_bytes))
+    o.push("openMs", std.json.Value.from_f64(open_ns.to_f64() / 1_000_000.0))
+    o.push("queries", std.json.Value.from_u64(n))
+    o.push("p50Us", std.json.Value.from_u64(p50))
+    o.push("p95Us", std.json.Value.from_u64(p95))
+    o.push("meanUs", std.json.Value.from_u64(mean))
+    o.push("maxUs", std.json.Value.from_u64(maxv))
+    o.push("rssBytes", std.json.Value.from_u64(rss))
+    o.push("peakRssBytes", std.json.Value.from_u64(peak))
+    o.push("hits", std.json.Value.from_u64(hits_total))
+    let s = std.json.Value.encode(o.finish())
+    s.push("\n")
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

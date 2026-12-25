@@ -1,0 +1,210 @@
+namespace bsearch
+
+fn build_sample(dir: str) -> Index needs { std.sys.Fs } fails { Error } {
+    let w = IndexWriter.create(dir, IndexConfig {})?
+    let _ = w.add_fields([
+        FieldText { name: "title", value: "Rust Programming" },
+        FieldText { name: "body", value: "Rust is a systems programming language. Rust focuses on safety and speed." },
+    ])
+    let _ = w.add_fields([
+        FieldText { name: "title", value: "Blood Language" },
+        FieldText { name: "body", value: "Blood is a systems language that compiles to native code. It focuses on safety." },
+    ])
+    let _ = w.add_fields([
+        FieldText { name: "title", value: "Search Engines" },
+        FieldText { name: "body", value: "A search engine uses an inverted index and BM25 ranking. Rust powers some." },
+    ])
+    let _ = w.commit()?
+    Index.open(dir)?
+}
+
+test "index round trip: term, phrase, boolean, field, prefix, fuzzy" {
+    provide { std.sys.MemFs } {
+        let idx = build_sample("/idx")?
+        assert idx.doc_count() == 3
+        assert idx.segment_count() == 1
+        assert idx.manifest.fields.len() == 2
+        assert idx.manifest.fields[0] == "title" && idx.manifest.fields[1] == "body"
+
+        let r = search_index(idx, "rust", SearchOptions { limit: 10 })?
+        assert r.total == 2
+        assert r.hits[0].doc == 0
+        assert r.hits[1].doc == 2
+        assert r.hits[0].score > r.hits[1].score
+
+        let r2 = search_index(idx, "\"systems programming\"", SearchOptions { limit: 10 })?
+        assert r2.total == 1 && r2.hits[0].doc == 0
+
+        let r3 = search_index(idx, "\"systems language\"", SearchOptions { limit: 10 })?
+        assert r3.total == 1 && r3.hits[0].doc == 1
+
+        let r4 = search_index(idx, "rust AND safety", SearchOptions { limit: 10 })?
+        assert r4.total == 1 && r4.hits[0].doc == 0
+
+        let r5 = search_index(idx, "rust OR blood", SearchOptions { limit: 10 })?
+        assert r5.total == 3
+
+        let r6 = search_index(idx, "rust NOT safety", SearchOptions { limit: 10 })?
+        assert r6.total == 1 && r6.hits[0].doc == 2
+
+        let r7 = search_index(idx, "rust -safety", SearchOptions { limit: 10 })?
+        assert r7.total == 1 && r7.hits[0].doc == 2
+
+        let r8 = search_index(idx, "title:rust", SearchOptions { limit: 10 })?
+        assert r8.total == 1 && r8.hits[0].doc == 0
+
+        let r9 = search_index(idx, "body:rust", SearchOptions { limit: 10 })?
+        assert r9.total == 2
+
+        let r10 = search_index(idx, "title:blood", SearchOptions { limit: 10 })?
+        assert r10.total == 1 && r10.hits[0].doc == 1
+
+        let r11 = search_index(idx, "prog*", SearchOptions { limit: 10 })?
+        assert r11.total == 1 && r11.hits[0].doc == 0
+
+        let r12 = search_index(idx, "systms~1", SearchOptions { limit: 10 })?
+        assert r12.total == 2
+
+        let r13 = search_index(idx, "systms~2", SearchOptions { limit: 10 })?
+        assert r13.total == 2
+
+        let r14 = search_index(idx, "langauge~2", SearchOptions { limit: 10 })?
+        assert r14.total == 2
+
+        let r15 = search_index(idx, "(rust OR blood) AND safety", SearchOptions { limit: 10 })?
+        assert r15.total == 2
+
+        let r16 = search_index(idx, "title:\"blood language\"", SearchOptions { limit: 10 })?
+        assert r16.total == 1 && r16.hits[0].doc == 1
+
+        let r17 = search_index(idx, "", SearchOptions { limit: 10 })?
+        assert r17.total == 3
+
+        let r18 = search_index(idx, "rust", SearchOptions { limit: 1, offset: 1 })?
+        assert r18.total == 2 && r18.hits.len() == 1 && r18.hits[0].doc == 2
+
+        let r19 = search_index(idx, "nonexistentterm", SearchOptions { limit: 10 })?
+        assert r19.total == 0
+    }
+}
+
+test "stored documents round trip as JSON" {
+    provide { std.sys.MemFs } {
+        let idx = build_sample("/idx2")?
+        let j0 = idx.doc_json(0) ?? ""
+        assert j0.contains("\"title\":\"Rust Programming\"")
+        let dv = idx.doc_value(0)
+        assert dv is .Some(_)
+        let v = dv ?? .Null
+        let vt = v.get_view("title")
+        if vt is .Some(t) {
+            let ts: str = t.as_str() ?? ""
+            assert ts == "Rust Programming"
+        } else {
+            assert false
+        }
+        assert idx.doc_json(99) is .None
+        let j2 = idx.doc_json(2) ?? ""
+        assert j2.contains("\"title\":\"Search Engines\"")
+    }
+}
+
+test "malformed queries fail cleanly" {
+    provide { std.sys.MemFs } {
+        let idx = build_sample("/idx3")?
+        let bad: Vec<str> = ["\"unterminated", "unknown:foo", "a OR", "AND b", "(a", "a)", "a~5", "\"\"", "()", "NOT"]
+        for q in bad {
+            let r: u64 = try { let _ = search_index(idx, q, SearchOptions {})?; 0 } catch { Error { .. } => 1 }
+            assert r == 1
+        }
+    }
+}
+
+test "incremental commits, multiple segments and merge policy" {
+    provide { std.sys.MemFs } {
+        let w = IndexWriter.create("/idx4", IndexConfig {})?
+        let _ = w.add_fields([FieldText { name: "body", value: "alpha beta gamma" }])
+        let _ = w.commit()?
+        let w2 = IndexWriter.open("/idx4", IndexConfig {})?
+        let _ = w2.add_fields([FieldText { name: "body", value: "beta delta epsilon" }])
+        let _ = w2.commit()?
+        let idx = Index.open("/idx4")?
+        assert idx.doc_count() == 2
+        assert idx.segment_count() == 2
+        let r = search_index(idx, "beta", SearchOptions {})?
+        assert r.total == 2
+        let r2 = search_index(idx, "alpha", SearchOptions {})?
+        assert r2.total == 1 && r2.hits[0].doc == 0
+        let r3 = search_index(idx, "epsilon", SearchOptions {})?
+        assert r3.total == 1 && r3.hits[0].doc == 1
+
+        let w3 = IndexWriter.open("/idx4", IndexConfig {})?
+        let i: u64 = 0
+        while i < 8 {
+            let _ = w3.add_fields([FieldText { name: "body", value: "filler word number ${i} beta" }])
+            let _ = w3.commit()?
+            i += 1
+        }
+        let idx2 = Index.open("/idx4")?
+        assert idx2.doc_count() == 10
+        assert idx2.segment_count() == 2
+        let r4 = search_index(idx2, "beta", SearchOptions { limit: 20 })?
+        assert r4.total == 10
+        let r5 = search_index(idx2, "alpha", SearchOptions {})?
+        assert r5.total == 1 && r5.hits[0].doc == 0
+        let r6 = search_index(idx2, "number 7", SearchOptions {})?
+        assert r6.total == 1 && r6.hits[0].doc == 9
+        let r7 = search_index(idx2, "\"filler word\"", SearchOptions { limit: 20 })?
+        assert r7.total == 8
+    }
+}
+
+test "json documents flatten nested fields and require an id" {
+    provide { std.sys.MemFs } {
+        let w = IndexWriter.create("/idx5", IndexConfig {})?
+        let d1 = std.json.Value.parse(r#"{"id": "a1", "title": "Ada Lovelace", "year": 1843, "tags": ["math", "engines"], "author": {"name": "Ada", "city": "London"}}"#)?
+        let d2 = std.json.Value.parse(r#"{"id": 2, "title": "Grace Hopper", "year": 1952, "tags": ["compilers"], "author": {"name": "Grace", "city": "New York"}}"#)?
+        let _ = w.add_json(d1)?
+        let _ = w.add_json(d2)?
+        let _ = w.commit()?
+        let idx = Index.open("/idx5")?
+        assert idx.doc_count() == 2
+        let r = search_index(idx, "author.name:ada", SearchOptions {})?
+        assert r.total == 1 && r.hits[0].doc == 0
+        let r2 = search_index(idx, "tags:compilers", SearchOptions {})?
+        assert r2.total == 1 && r2.hits[0].doc == 1
+        let r3 = search_index(idx, "year:1843", SearchOptions {})?
+        assert r3.total == 1 && r3.hits[0].doc == 0
+        let r4 = search_index(idx, "author.city:london", SearchOptions {})?
+        assert r4.total == 1 && r4.hits[0].doc == 0
+        let j = idx.doc_json(0) ?? ""
+        assert j.contains("\"id\":\"a1\"")
+        let bad = std.json.Value.parse(r#"{"title": "no id"}"#)?
+        let w2 = IndexWriter.open("/idx5", IndexConfig {})?
+        let r5: u64 = try { let _ = w2.add_json(bad)?; 0 } catch { Error { .. } => 1 }
+        assert r5 == 1
+    }
+}
+
+test "info reports counts and size" {
+    provide { std.sys.MemFs } {
+        let idx = build_sample("/idx6")?
+        let inf = idx.info()
+        assert inf.docs == 3
+        assert inf.segments == 1
+        assert inf.terms > 20
+        assert inf.tokens > 30
+        assert inf.size_bytes > 0
+        assert inf.k1 == 1.2 && inf.b == 0.75
+        assert inf.fields.len() == 2
+    }
+}
+
+test "edit distance over unicode scalars" {
+    assert edit_distance("kitten", "sitting", 3) == 3
+    assert edit_distance("rust", "rust", 2) == 0
+    assert edit_distance("rust", "dust", 2) == 1
+    assert edit_distance("rust", "rst", 2) == 1
+    assert edit_distance("café", "cafe", 2) == 1
+    assert edit_distance("abc", "xyz", 2) == 3
+}

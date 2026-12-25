@@ -1,0 +1,129 @@
+namespace bsearch
+
+/// Append `v` as an unsigned LEB128 varint.
+pub fn encode_varint(mut out: std.bytes.Bytes, v: u64) {
+    let x: u64 = v
+    while x >= 128 {
+        out.push_byte(((x & 127) | 128).to_u8())
+        x >>= 7
+    }
+    out.push_byte(x.to_u8())
+}
+
+/// Decode an unsigned LEB128 varint at `bytes[pos]`, advancing `pos`.
+pub fn decode_varint(bytes: [u8], mut pos: u64) -> u64 fails { Error } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    let done: bool = false
+    while !done {
+        if pos >= bytes.len {
+            fail Error { message: "truncated varint" }
+        }
+        let b: u8 = bytes[pos]
+        pos += 1
+        if shift > 63 || (shift == 63 && b > 1) {
+            fail Error { message: "varint overflow" }
+        }
+        result |= (b & 127).to_u64() << shift
+        if b < 128 {
+            done = true
+        } else {
+            shift += 7
+        }
+    }
+    result
+}
+
+/// One occurrence of a term in a document: field id and position within that field.
+@derive(Copy)
+pub struct Occ {
+    pub field: u32,
+    pub pos: u32,
+}
+
+/// A decoded posting: segment-local document id, total term frequency and, when
+/// positions were requested, every occurrence in (field, position) order.
+pub struct Posting {
+    pub doc: u32,
+    pub tf: u32,
+    pub occ: Vec<Occ>,
+}
+
+/// Pack an occurrence into one `u64`: `(doc << 40) | (field << 32) | pos`.
+pub fn pack_occ(doc: u64, field: u64, pos: u64) -> u64 {
+    (doc << 40) | (field << 32) | pos
+}
+
+/// Encode a posting list from packed occurrences sorted by doc, field and position.
+/// Returns the number of postings (document frequency).
+pub fn encode_postings(mut out: std.bytes.Bytes, occs: Vec<u64>) -> u64 {
+    let df: u64 = 0
+    let i: u64 = 0
+    let prev_doc: u64 = 0
+    let n: u64 = occs.len()
+    while i < n {
+        let doc: u64 = occs[i] >> 40
+        let j: u64 = i
+        while j < n && (occs[j] >> 40) == doc {
+            j += 1
+        }
+        let delta: u64 = if df == 0 { doc } else { doc - prev_doc }
+        encode_varint(mut out, delta)
+        encode_varint(mut out, j - i)
+        let k: u64 = i
+        let prev_field: u64 = 0
+        let prev_pos: u64 = 0
+        let first_in_field: bool = true
+        while k < j {
+            let f: u64 = (occs[k] >> 32) & 0xFF
+            let p: u64 = occs[k] & 0xFFFFFFFF
+            encode_varint(mut out, f)
+            if first_in_field || f != prev_field {
+                encode_varint(mut out, p)
+                first_in_field = false
+            } else {
+                encode_varint(mut out, p - prev_pos)
+            }
+            prev_field = f
+            prev_pos = p
+            k += 1
+        }
+        prev_doc = doc
+        df += 1
+        i = j
+    }
+    df
+}
+
+/// Decode a posting list. When `keep_positions` is false the `occ` vectors stay
+/// empty and only document ids and term frequencies are filled.
+pub fn decode_postings(bytes: [u8], keep_positions: bool) -> Vec<Posting> fails { Error } {
+    let out: Vec<Posting> = []
+    let pos: u64 = 0
+    let prev_doc: u64 = 0
+    let first: bool = true
+    while pos < bytes.len {
+        let delta: u64 = decode_varint(bytes, mut pos)?
+        let tf: u64 = decode_varint(bytes, mut pos)?
+        let doc: u64 = if first { delta } else { prev_doc + delta }
+        first = false
+        prev_doc = doc
+        let occ: Vec<Occ> = []
+        let prev_field: u64 = 0
+        let prev_pos: u64 = 0
+        let k: u64 = 0
+        while k < tf {
+            let f: u64 = decode_varint(bytes, mut pos)?
+            let d: u64 = decode_varint(bytes, mut pos)?
+            let p: u64 = if k == 0 || f != prev_field { d } else { prev_pos + d }
+            if keep_positions {
+                occ.push(Occ { field: f.to_u32(), pos: p.to_u32() })
+            }
+            prev_field = f
+            prev_pos = p
+            k += 1
+        }
+        out.push(Posting { doc: doc.to_u32(), tf: tf.to_u32(), occ })
+    }
+    out
+}

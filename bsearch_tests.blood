@@ -1,0 +1,141 @@
+namespace bsearch
+
+test "tokenizer splits on punctuation and lowercases" {
+    let toks = tokenize("Hello, World! It's 2026.")
+    assert toks.len() == 5
+    assert toks[0].text == "hello"
+    assert toks[1].text == "world"
+    assert toks[2].text == "it"
+    assert toks[3].text == "s"
+    assert toks[4].text == "2026"
+    assert toks[0].pos == 0
+    assert toks[4].pos == 4
+    assert toks[0].start == 0 && toks[0].end == 5
+}
+
+test "tokenizer handles unicode letters and lowercasing" {
+    let toks = tokenize("Café CAFÉ naïve ÜBER 日本語")
+    assert toks.len() == 5
+    assert toks[0].text == "café"
+    assert toks[1].text == "café"
+    assert toks[2].text == "naïve"
+    assert toks[3].text == "über"
+    assert toks[4].text == "日本語"
+}
+
+test "tokenizer keeps combining marks inside a token" {
+    let toks = tokenize("cafe\u{301} au lait")
+    assert toks.len() == 3
+    assert toks[0].text == "cafe\u{301}"
+    assert toks[1].text == "au"
+}
+
+test "tokenizer returns nothing for punctuation only" {
+    assert tokenize("... --- !!!").len() == 0
+    assert tokenize("").len() == 0
+}
+
+test "varint round trip" {
+    let vals: Vec<u64> = [0, 1, 127, 128, 300, 16383, 16384, 1_000_000, 0xFFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF]
+    let b = std.bytes.Bytes.new()
+    for v in vals {
+        encode_varint(mut b, v)
+    }
+    let bytes = b.view_of()
+    let pos: u64 = 0
+    for v in vals {
+        let got = decode_varint(bytes, mut pos)?
+        assert got == v
+    }
+    assert pos == bytes.len
+}
+
+test "varint rejects truncated and overflowing input" {
+    let pos: u64 = 0
+    let r1 = try { decode_varint(b"\x80", mut pos)? } catch { Error { .. } => 999 }
+    assert r1 == 999
+    let pos2: u64 = 0
+    let r2 = try { decode_varint(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01", mut pos2)? } catch { Error { .. } => 999 }
+    assert r2 == 999
+}
+
+test "posting list round trip with positions" {
+    let occs: Vec<u64> = [
+        pack_occ(0, 0, 0), pack_occ(0, 0, 3), pack_occ(0, 1, 1),
+        pack_occ(2, 0, 5),
+        pack_occ(7, 1, 0), pack_occ(7, 1, 2), pack_occ(7, 1, 4),
+    ]
+    let b = std.bytes.Bytes.new()
+    let df = encode_postings(mut b, occs)
+    assert df == 3
+    let got = decode_postings(b.view_of(), true)?
+    assert got.len() == 3
+    assert got[0].doc == 0 && got[0].tf == 3
+    assert got[0].occ.len() == 3
+    assert got[0].occ[0].field == 0 && got[0].occ[0].pos == 0
+    assert got[0].occ[1].field == 0 && got[0].occ[1].pos == 3
+    assert got[0].occ[2].field == 1 && got[0].occ[2].pos == 1
+    assert got[1].doc == 2 && got[1].tf == 1
+    assert got[2].doc == 7 && got[2].tf == 3
+    assert got[2].occ[2].pos == 4
+    let no_pos = decode_postings(b.view_of(), false)?
+    assert no_pos[2].tf == 3 && no_pos[2].occ.len() == 0
+}
+
+test "posting list rejects malformed bytes" {
+    let r: u64 = try { let _ = decode_postings(b"\x05\x02\x00", false)?; 0 } catch { Error { .. } => 999 }
+    assert r == 999
+}
+
+test "bm25 math matches the formula" {
+    let bm = Bm25 { k1: 1.2, b: 0.75 }
+    let n: u64 = 1000
+    let df: u64 = 10
+    let tf: f64 = 3.0
+    let dl: f64 = 100.0
+    let avgdl: f64 = 80.0
+    let idf = idf(df, n)
+    let base: f64 = 1.0 + (1000.0 - 10.0 + 0.5) / (10.0 + 0.5)
+    let expect_idf: f64 = base.ln()
+    assert (idf - expect_idf).abs() < 1e-12
+    let s = bm25_score(bm, tf, df, dl, avgdl, n)
+    let expect: f64 = expect_idf * (tf * 2.2) / (tf + 1.2 * (1.0 - 0.75 + 0.75 * 100.0 / 80.0))
+    assert (s - expect).abs() < 1e-12
+    assert bm25_score(bm, 0.0, df, dl, avgdl, n) == 0.0
+    assert bm25_score(bm, tf, 0, dl, avgdl, n) == 0.0
+    assert bm25_score(bm, tf, df, dl, avgdl, 0) == 0.0
+    assert bm25_score(bm, tf, df, dl, avgdl, n) > 0.0
+    assert bm25_score(bm, 10.0, df, dl, avgdl, n) > s
+    assert bm25_score(bm, tf, df, 200.0, avgdl, n) < s
+}
+
+
+test "json dom get_view sanity" {
+    let v = std.json.Value.parse(r#"{"id":0,"title":"Rust Programming"}"#)?
+    assert v.get_view("title") is .Some(_)
+    assert v.get_view("nope") is .None
+}
+
+test "json object builder round trip" {
+    let o = std.json.object()
+    o.push("id", std.json.Value.from_u64(0))
+    o.push("title", .Str { value: "Rust Programming" })
+    let s = std.json.Value.encode(o.finish())
+    let v = std.json.Value.parse(s)?
+    assert v.get_view("title") is .Some(_)
+}
+
+fn opt_str(x: bool) -> Option<str> {
+    if x { .Some("hi") } else { .None }
+}
+
+fn opt_val(x: bool) -> Option<u64> {
+    let t = opt_str(x) ?? return .None
+    .Some(t.len())
+}
+
+test "option return fallback" {
+    assert opt_val(true) is .Some(2)
+    assert opt_val(false) is .None
+}
+

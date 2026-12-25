@@ -1,0 +1,616 @@
+namespace bsearch
+
+pub const MANIFEST_FILE: str = "manifest.json"
+pub const INDEX_FORMAT_VERSION: u64 = 1
+pub const MAX_SEGMENTS: u64 = 8
+
+/// One immutable segment listed in the manifest.
+@derive(Copy, std.Json)
+pub struct SegmentInfo {
+    pub id: u64,
+    pub base: u64,
+    pub docs: u64,
+    pub terms: u64,
+    pub tokens: u64,
+}
+
+/// The on-disk manifest (`manifest.json`): BM25 settings, schema fields and the
+/// list of live segments. Replaced atomically after every commit or merge.
+@derive(std.Json)
+pub struct Manifest {
+    pub version: u64,
+    pub k1: f64,
+    pub b: f64,
+    pub next_doc_id: u64,
+    pub next_segment_id: u64,
+    pub fields: Vec<str>,
+    pub segments: Vec<SegmentInfo>,
+}
+
+/// Per-document lengths stored in `seg_<id>.meta`.
+pub struct DocMeta {
+    pub total_len: u32,
+    pub field_ids: Vec<u32>,
+    pub field_lens: Vec<u32>,
+}
+
+pub fn DocMeta.field_len(m: DocMeta, field_id: u32) -> u32 {
+    for i in 0..m.field_ids.len() {
+        if m.field_ids[i] == field_id {
+            return m.field_lens[i]
+        }
+    }
+    0
+}
+
+/// One entry of a segment's sorted term dictionary.
+pub struct TermEntry {
+    pub term: str,
+    pub df: u32,
+    pub off: u64,
+    pub len: u64,
+}
+
+/// An opened segment: term dictionary, posting bytes, stored documents and lengths.
+pub struct SegmentReader {
+    pub info: SegmentInfo,
+    pub terms: Vec<TermEntry>,
+    pub post: Vec<u8>,
+    pub docs: Vec<u8>,
+    pub doc_off: Vec<u64>,
+    pub meta: Vec<DocMeta>,
+    pub field_tokens: Vec<u64>,
+    pub field_docs: Vec<u64>,
+}
+
+/// An opened index: the manifest plus every live segment loaded into memory.
+pub struct Index {
+    pub dir: str,
+    pub manifest: Manifest,
+    pub segments: Vec<SegmentReader>,
+}
+
+/// An index writer accumulating one new segment in memory.
+pub struct IndexWriter {
+    pub dir: str,
+    pub manifest: Manifest,
+    pub docs: Vec<str>,
+    pub metas: Vec<DocMeta>,
+    pub postings: Map<str, Vec<u64>>,
+    pub tokens: u64,
+}
+
+fn seg_path(dir: str, id: u64, ext: str) -> str {
+    std.path.join(dir, "seg_${id}.$ext")
+}
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot read '$path'" },
+    }
+}
+
+fn write_file(path: str, move b: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b)) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot write '$path'" },
+    }
+}
+
+fn write_manifest(dir: str, manifest: Manifest) needs { std.sys.Fs } fails { Error } {
+    let text = std.json.encode(manifest)
+    let path = std.path.join(dir, MANIFEST_FILE)
+    std.sys.Fs.write_atomic(path, text) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot write manifest in '$dir'" },
+    }
+}
+
+fn read_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, MANIFEST_FILE)
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Error { message: "no index at '$dir' (cannot read manifest.json)" },
+        std.Malformed { .. } => fail Error { message: "manifest.json in '$dir' is not valid UTF-8" },
+    }
+    std.json.decode<Manifest>(text) catch {
+        std.json.Bad { .. } => fail Error { message: "manifest.json in '$dir' is malformed" },
+    }
+}
+
+fn field_id_or_add(mut fields: Vec<str>, name: str) -> u32 {
+    for i in 0..fields.len() {
+        if fields[i] == name {
+            return i.to_u32()
+        }
+    }
+    let id: u32 = fields.len().to_u32()
+    fields.push(name.clone())
+    id
+}
+
+/// Parse a segment's term dictionary bytes into sorted entries.
+fn parse_terms(bytes: Vec<u8>) -> Vec<TermEntry> fails { Error } {
+    let terms: Vec<TermEntry> = []
+    let pos: u64 = 0
+    let count: u64 = decode_varint(bytes, mut pos)?
+    let i: u64 = 0
+    while i < count {
+        let tlen: u64 = decode_varint(bytes, mut pos)?
+        if pos + tlen > bytes.len() {
+            fail Error { message: "malformed term dictionary" }
+        }
+        let term: str = std.text.from_utf8_slice(bytes[pos..pos + tlen]) catch {
+            std.Malformed { .. } => fail Error { message: "malformed term dictionary" },
+        }
+        pos += tlen
+        let df: u64 = decode_varint(bytes, mut pos)?
+        let off: u64 = decode_varint(bytes, mut pos)?
+        let len: u64 = decode_varint(bytes, mut pos)?
+        terms.push(TermEntry { term, df: df.to_u32(), off, len })
+        i += 1
+    }
+    terms
+}
+
+/// Parse a segment's per-document length table.
+fn parse_meta(bytes: Vec<u8>, n_docs: u64, n_fields: u64) -> (Vec<DocMeta>, Vec<u64>, Vec<u64>) fails { Error } {
+    let meta: Vec<DocMeta> = []
+    let field_tokens: Vec<u64> = Vec.filled(n_fields, 0)
+    let field_docs: Vec<u64> = Vec.filled(n_fields, 0)
+    let pos: u64 = 0
+    let d: u64 = 0
+    while d < n_docs {
+        let total_len: u64 = decode_varint(bytes, mut pos)?
+        let nf: u64 = decode_varint(bytes, mut pos)?
+        let field_ids: Vec<u32> = []
+        let field_lens: Vec<u32> = []
+        let k: u64 = 0
+        while k < nf {
+            let fid: u64 = decode_varint(bytes, mut pos)?
+            let flen: u64 = decode_varint(bytes, mut pos)?
+            if fid < n_fields {
+                field_tokens[fid] += flen
+                if flen > 0 {
+                    field_docs[fid] += 1
+                }
+            }
+            field_ids.push(fid.to_u32())
+            field_lens.push(flen.to_u32())
+            k += 1
+        }
+        meta.push(DocMeta { total_len: total_len.to_u32(), field_ids, field_lens })
+        d += 1
+    }
+    (meta, field_tokens, field_docs)
+}
+
+/// Open one segment from disk.
+pub fn SegmentReader.open(dir: str, info: SegmentInfo, n_fields: u64) -> SegmentReader needs { std.sys.Fs } fails { Error } {
+    let terms_bytes = read_file(seg_path(dir, info.id, "terms"))?
+    let post = read_file(seg_path(dir, info.id, "post"))?
+    let docs = read_file(seg_path(dir, info.id, "docs"))?
+    let meta_bytes = read_file(seg_path(dir, info.id, "meta"))?
+    let terms = parse_terms(terms_bytes)?
+    let doc_off: Vec<u64> = []
+    let dpos: u64 = 0
+    let d: u64 = 0
+    while d < info.docs {
+        let dlen: u64 = decode_varint(docs, mut dpos)?
+        if dpos + dlen > docs.len() {
+            fail Error { message: "malformed document store in segment ${info.id}" }
+        }
+        doc_off.push(dpos)
+        doc_off.push(dpos + dlen)
+        dpos += dlen
+        d += 1
+    }
+    let (meta, field_tokens, field_docs) = parse_meta(meta_bytes, info.docs, n_fields)?
+    SegmentReader { info: info.clone(), terms, post, docs, doc_off, meta, field_tokens, field_docs }
+}
+
+/// Binary search a sorted term table; returns the entry index or `None`.
+pub fn find_term(terms: Vec<TermEntry>, term: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = terms.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let t = terms[mid].term
+        if t == term {
+            return .Some(mid)
+        }
+        if t < term {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// First index whose term is >= `key`.
+pub fn lower_bound(terms: Vec<TermEntry>, key: str) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = terms.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if terms[mid].term < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+pub fn Index.open(dir: str) -> Index needs { std.sys.Fs } fails { Error } {
+    let manifest = read_manifest(dir)?
+    if manifest.version != INDEX_FORMAT_VERSION {
+        fail Error { message: "unsupported index format version ${manifest.version}" }
+    }
+    let segments: Vec<SegmentReader> = []
+    for s in manifest.segments {
+        segments.push(SegmentReader.open(dir, s, manifest.fields.len())?)
+    }
+    Index { dir: dir.clone(), manifest, segments }
+}
+
+pub fn Index.doc_count(idx: Index) -> u64 {
+    let n: u64 = 0
+    for s in idx.segments {
+        n += s.info.docs
+    }
+    n
+}
+
+pub fn Index.term_count(idx: Index) -> u64 {
+    let n: u64 = 0
+    for s in idx.segments {
+        n += s.terms.len()
+    }
+    n
+}
+
+pub fn Index.segment_count(idx: Index) -> u64 {
+    idx.manifest.segments.len()
+}
+
+pub fn Index.size_bytes(idx: Index) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    let mpath = std.path.join(idx.dir, MANIFEST_FILE)
+    let msz: u64 = try { std.sys.Fs.stat(mpath)?.len } catch { std.sys.IoError { .. } => 0 }
+    total += msz
+    for s in idx.manifest.segments {
+        for ext in ["terms", "post", "docs", "meta"] {
+            let p = seg_path(idx.dir, s.id, ext)
+            let sz: u64 = try { std.sys.Fs.stat(p)?.len } catch { std.sys.IoError { .. } => 0 }
+            total += sz
+        }
+    }
+    total
+}
+
+pub fn Index.info(idx: Index) -> IndexInfo needs { std.sys.Fs } {
+    let tokens: u64 = 0
+    for s in idx.segments {
+        tokens += s.info.tokens
+    }
+    IndexInfo {
+        docs: idx.doc_count(),
+        segments: idx.segment_count(),
+        terms: idx.term_count(),
+        tokens,
+        size_bytes: idx.size_bytes(),
+        k1: idx.manifest.k1,
+        b: idx.manifest.b,
+        fields: idx.manifest.fields.clone(),
+    }
+}
+
+/// Stored JSON text of global document `doc`, or `None` when out of range.
+pub fn Index.doc_json(idx: Index, doc: u64) -> Option<str> {
+    for s in idx.segments {
+        let base: u64 = s.info.base
+        if doc >= base && doc < base + s.info.docs {
+            let local: u64 = doc - base
+            let a: u64 = s.doc_off[local * 2]
+            let b: u64 = s.doc_off[local * 2 + 1]
+            let text = std.text.from_utf8_slice(s.docs[a..b]) catch { std.Malformed { .. } => return .None }
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+/// Parsed JSON value of global document `doc`.
+pub fn Index.doc_value(idx: Index, doc: u64) -> Option<std.json.Value> {
+    let text = idx.doc_json(doc) ?? return .None
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+pub fn IndexWriter.create(dir: str, config: IndexConfig) -> IndexWriter needs { std.sys.Fs } fails { Error } {
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    if exists {
+        std.sys.Fs.remove_tree(dir) catch {
+            std.sys.IoError { .. } => fail Error { message: "cannot clear '$dir'" },
+        }
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot create '$dir'" },
+    }
+    let manifest = Manifest {
+        version: INDEX_FORMAT_VERSION,
+        k1: config.k1,
+        b: config.b,
+        next_doc_id: 0,
+        next_segment_id: 0,
+        fields: [],
+        segments: [],
+    }
+    write_manifest(dir, manifest)?
+    IndexWriter { dir: dir.clone(), manifest, docs: [], metas: [], postings: Map.new(), tokens: 0 }
+}
+
+pub fn IndexWriter.open(dir: str, config: IndexConfig) -> IndexWriter needs { std.sys.Fs } fails { Error } {
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    let mpath = std.path.join(dir, MANIFEST_FILE)
+    let has_manifest = exists && (std.sys.Fs.exists(mpath) catch { std.sys.IoError { .. } => false })
+    if !has_manifest {
+        return IndexWriter.create(dir, config)?
+    }
+    let manifest = read_manifest(dir)?
+    IndexWriter { dir: dir.clone(), manifest, docs: [], metas: [], postings: Map.new(), tokens: 0 }
+}
+
+/// Index one document: `json_text` is what `doc_json` returns later, `fields` are
+/// the named texts to tokenize and index.
+pub fn IndexWriter.add_document(mut w: IndexWriter, json_text: str, fields: Vec<FieldText>) -> u64 {
+    let doc_local: u64 = w.docs.len()
+    let total_len: u64 = 0
+    let field_ids: Vec<u32> = []
+    let field_lens: Vec<u32> = []
+    for ft in fields {
+        let fid: u32 = field_id_or_add(mut w.manifest.fields, ft.name)
+        let toks = tokenize(ft.value)
+        for t in toks {
+            w.postings.push_entry(t.text.clone(), pack_occ(doc_local, fid.to_u64(), t.pos.to_u64()))
+        }
+        total_len += toks.len()
+        field_ids.push(fid)
+        field_lens.push(toks.len().to_u32())
+    }
+    w.docs.push(json_text.clone())
+    w.metas.push(DocMeta { total_len: total_len.to_u32(), field_ids, field_lens })
+    w.tokens += total_len
+    doc_local
+}
+
+/// Index a document given as named fields; the stored JSON is
+/// `{"id": <global id>, <field>: <value>, ...}`.
+pub fn IndexWriter.add_fields(mut w: IndexWriter, fields: Vec<FieldText>) -> u64 {
+    let doc_id: u64 = w.manifest.next_doc_id + w.docs.len()
+    let o = std.json.object()
+    o.push("id", std.json.Value.from_u64(doc_id))
+    for f in fields {
+        o.push(f.name, .Str { value: f.value.clone() })
+    }
+    let json_text = std.json.Value.encode(o.finish())
+    w.add_document(json_text, fields)
+}
+
+fn flatten_value(name: str, move v: std.json.Value, mut out: Vec<FieldText>, depth: u64) {
+    match move v {
+        .Str { value } => out.push(FieldText { name: name.clone(), value }),
+        .Number { value } => out.push(FieldText { name: name.clone(), value: value.text.clone() }),
+        .Bool { value } => out.push(FieldText { name: name.clone(), value: if value { "true" } else { "false" } }),
+        .Null => (),
+        .List { items } => {
+            if depth < 8 {
+                for i in 0..items.len() {
+                    flatten_value(name, items.get(i).clone(), mut out, depth + 1)
+                }
+            }
+        },
+        .Object { keys, values } => {
+            if depth < 8 {
+                for i in 0..keys.len() {
+                    let sub: str = "$name.${keys[i]}"
+                    flatten_value(sub, values.get(i).clone(), mut out, depth + 1)
+                }
+            }
+        },
+    }
+}
+
+/// Index a JSON document object. It must carry an `id` (string or number); every
+/// other field is indexed as text (numbers and booleans as their JSON text, nested
+/// objects as `parent.child`, arrays element by element). The original JSON is
+/// stored and returned in search results.
+pub fn IndexWriter.add_json(mut w: IndexWriter, doc: std.json.Value) -> u64 fails { Error } {
+    let json_text = std.json.Value.encode(doc)
+    let copy = doc.clone()
+    match move copy {
+        .Object { keys, values } => {
+            let has_id: bool = false
+            let fields: Vec<FieldText> = []
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if k == "id" {
+                    let ok = match values.get(i) {
+                        .Str { .. } => true,
+                        .Number { .. } => true,
+                        _ => false,
+                    }
+                    if !ok {
+                        fail Error { message: "document id must be a string or number" }
+                    }
+                    has_id = true
+                } else {
+                    flatten_value(k, values.get(i).clone(), mut fields, 0)
+                }
+            }
+            if !has_id {
+                fail Error { message: "document needs an id field (string or number)" }
+            }
+            w.add_document(json_text, fields)
+        },
+        _ => fail Error { message: "document must be a JSON object" },
+    }
+}
+
+/// Write the pending documents as a new immutable segment, update the manifest
+/// and merge all segments when there are more than `MAX_SEGMENTS`. Returns the
+/// new segment id (0 when there was nothing to commit).
+pub fn IndexWriter.commit(mut w: IndexWriter) -> u64 needs { std.sys.Fs } fails { Error } {
+    let docs: Vec<str> = std.mem.take(mut w.docs)
+    let metas: Vec<DocMeta> = std.mem.take(mut w.metas)
+    let postings: Map<str, Vec<u64>> = std.mem.take(mut w.postings)
+    let tokens: u64 = std.mem.take(mut w.tokens)
+    let ndocs: u64 = docs.len()
+    if ndocs == 0 {
+        return 0
+    }
+    let dir: str = w.dir.clone()
+    let seg_id: u64 = w.manifest.next_segment_id
+    let base: u64 = w.manifest.next_doc_id
+    let entries: Vec<(str, Vec<u64>)> = std.Map.into_entries(move postings)
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    let terms_body = std.bytes.Bytes.new()
+    let post_buf = std.bytes.Bytes.new()
+    let n_terms: u64 = entries.len()
+    for e in entries {
+        let term = e.0
+        let occs = e.1
+        let off: u64 = post_buf.len()
+        let df: u64 = encode_postings(mut post_buf, occs)
+        let len: u64 = post_buf.len() - off
+        encode_varint(mut terms_body, term.len())
+        terms_body.push_str(term)
+        encode_varint(mut terms_body, df)
+        encode_varint(mut terms_body, off)
+        encode_varint(mut terms_body, len)
+    }
+    let terms_buf = std.bytes.Bytes.new()
+    encode_varint(mut terms_buf, n_terms)
+    terms_buf.push_bytes(terms_body.view_of())
+    let docs_buf = std.bytes.Bytes.new()
+    for d in docs {
+        encode_varint(mut docs_buf, d.len())
+        docs_buf.push_str(d)
+    }
+    let meta_buf = std.bytes.Bytes.new()
+    for m in metas {
+        encode_varint(mut meta_buf, m.total_len.to_u64())
+        encode_varint(mut meta_buf, m.field_ids.len())
+        for i in 0..m.field_ids.len() {
+            encode_varint(mut meta_buf, m.field_ids[i].to_u64())
+            encode_varint(mut meta_buf, m.field_lens[i].to_u64())
+        }
+    }
+    write_file(seg_path(dir, seg_id, "terms"), move terms_buf)?
+    write_file(seg_path(dir, seg_id, "post"), move post_buf)?
+    write_file(seg_path(dir, seg_id, "docs"), move docs_buf)?
+    write_file(seg_path(dir, seg_id, "meta"), move meta_buf)?
+    w.manifest.next_doc_id += ndocs
+    w.manifest.next_segment_id = seg_id + 1
+    w.manifest.segments.push(SegmentInfo { id: seg_id, base, docs: ndocs, terms: n_terms, tokens })
+    if w.manifest.segments.len() > MAX_SEGMENTS {
+        let m: Manifest = w.manifest.clone()
+        w.manifest = merge_all(dir, move m)?
+    }
+    write_manifest(dir, w.manifest)?
+    seg_id
+}
+
+/// Merge every live segment into one new segment, then delete the old files.
+fn merge_all(dir: str, move manifest: Manifest) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let readers: Vec<SegmentReader> = []
+    for s in manifest.segments {
+        readers.push(SegmentReader.open(dir, s, manifest.fields.len())?)
+    }
+    let new_base: u64 = manifest.segments[0].base
+    let new_id: u64 = manifest.next_segment_id
+    let docs_buf = std.bytes.Bytes.new()
+    let meta_buf = std.bytes.Bytes.new()
+    let total_docs: u64 = 0
+    let total_tokens: u64 = 0
+    for r in readers {
+        docs_buf.push_bytes(r.docs.view_of())
+        for m in r.meta {
+            encode_varint(mut meta_buf, m.total_len.to_u64())
+            encode_varint(mut meta_buf, m.field_ids.len())
+            for i in 0..m.field_ids.len() {
+                encode_varint(mut meta_buf, m.field_ids[i].to_u64())
+                encode_varint(mut meta_buf, m.field_lens[i].to_u64())
+            }
+        }
+        total_docs += r.info.docs
+        total_tokens += r.info.tokens
+    }
+    let idxs: Vec<u64> = Vec.filled(readers.len(), 0)
+    let terms_body = std.bytes.Bytes.new()
+    let post_buf = std.bytes.Bytes.new()
+    let term_count: u64 = 0
+    loop {
+        let best: str = ""
+        let have: bool = false
+        for i in 0..readers.len() {
+            if idxs[i] < readers[i].terms.len() {
+                let t = readers[i].terms[idxs[i]].term
+                if !have || t < best {
+                    best = t.clone()
+                    have = true
+                }
+            }
+        }
+        if !have {
+            break
+        }
+        let occs: Vec<u64> = []
+        for i in 0..readers.len() {
+            if idxs[i] < readers[i].terms.len() && readers[i].terms[idxs[i]].term == best {
+                let e_off: u64 = readers[i].terms[idxs[i]].off
+                let e_len: u64 = readers[i].terms[idxs[i]].len
+                let ps = decode_postings(readers[i].post[e_off..e_off + e_len], true)?
+                let base_i: u64 = readers[i].info.base
+                for p in ps {
+                    let new_doc: u64 = base_i + p.doc.to_u64() - new_base
+                    for o in p.occ {
+                        occs.push(pack_occ(new_doc, o.field.to_u64(), o.pos.to_u64()))
+                    }
+                }
+                idxs[i] += 1
+            }
+        }
+        let off: u64 = post_buf.len()
+        let df: u64 = encode_postings(mut post_buf, occs)
+        let len: u64 = post_buf.len() - off
+        encode_varint(mut terms_body, best.len())
+        terms_body.push_str(best)
+        encode_varint(mut terms_body, df)
+        encode_varint(mut terms_body, off)
+        encode_varint(mut terms_body, len)
+        term_count += 1
+    }
+    let terms_buf = std.bytes.Bytes.new()
+    encode_varint(mut terms_buf, term_count)
+    terms_buf.push_bytes(terms_body.view_of())
+    write_file(seg_path(dir, new_id, "terms"), move terms_buf)?
+    write_file(seg_path(dir, new_id, "post"), move post_buf)?
+    write_file(seg_path(dir, new_id, "docs"), move docs_buf)?
+    write_file(seg_path(dir, new_id, "meta"), move meta_buf)?
+    for s in manifest.segments {
+        for ext in ["terms", "post", "docs", "meta"] {
+            let _ = try { std.sys.Fs.remove(seg_path(dir, s.id, ext))?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    let merged = SegmentInfo { id: new_id, base: new_base, docs: total_docs, terms: term_count, tokens: total_tokens }
+    let new_segments: Vec<SegmentInfo> = [merged]
+    Manifest {
+        version: manifest.version,
+        k1: manifest.k1,
+        b: manifest.b,
+        next_doc_id: manifest.next_doc_id,
+        next_segment_id: new_id + 1,
+        fields: manifest.fields,
+        segments: new_segments,
+    }
+}

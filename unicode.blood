@@ -1,0 +1,38 @@
+namespace bsearch
+
+/// Whether `c` is a token character: a Unicode letter, number or mark.
+pub fn is_word_cp(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = WORD_RANGES.len() / 2
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let a: u32 = WORD_RANGES[mid * 2]
+        let b: u32 = WORD_RANGES[mid * 2 + 1]
+        if c < a {
+            hi = mid
+        } else if c > b {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Simple Unicode lowercase mapping (Unicode 16.0); returns `c` when it has no mapping.
+pub fn lower_cp(c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = LOWER_KEYS.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let k: u32 = LOWER_KEYS[mid]
+        if c < k {
+            hi = mid
+        } else if c > k {
+            lo = mid + 1
+        } else {
+            return LOWER_VALS[mid]
+        }
+    }
+    c
+}

@@ -1,0 +1,404 @@
+namespace bsearch
+
+fn usage_text() -> str {
+    "bsearch 0.1.0 - full-text search engine (BM25, inverted index, immutable segments)\n\nusage:\n  bsearch index <dir> <files...> [--k1 F] [--b F]\n  bsearch add <dir> <files...> [--k1 F] [--b F]\n  bsearch search <dir> \"query\" [--limit N] [--offset N] [--json]\n  bsearch info <dir> [--json]\n  bsearch serve <dir> --port 7700\n  bsearch --version\n  bsearch --help\n\n<files...> are UTF-8 text files or directories (walked recursively).\nindex creates a fresh index; add appends a new segment to an existing index.\nquery syntax: terms (implicit AND), \"phrases\", AND / OR / NOT (-term),\n  parentheses, field:term, field:\"phrase\", prefix term*, fuzzy term~1 / term~2.\nexit codes: 0 success, 1 index/input error, 2 usage error\n"
+}
+
+fn basename(path: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' {
+            cut = i + 1
+        }
+        i += 1
+    }
+    path[cut..path.len()].clone()
+}
+
+fn stem(name: str) -> str {
+    let dot: u64 = name.len()
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            dot = i
+            break
+        }
+        i += 1
+    }
+    name[0..dot].clone()
+}
+
+fn collect_files(path: str, mut out: Vec<str>) -> u64 needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot stat '$path'" },
+    }
+    if st.kind is .Dir {
+        let entries = std.sys.Fs.list(path) catch {
+            std.sys.IoError { .. } => fail Error { message: "cannot list '$path'" },
+        }
+        let n: u64 = 0
+        for e in entries {
+            let child = std.path.join(path, e.name)
+            n += collect_files(child, mut out)?
+        }
+        return n
+    }
+    out.push(path.clone())
+    1
+}
+
+fn index_one(mut w: IndexWriter, path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot read '$path'" },
+        std.Malformed { .. } => return 0,
+    }
+    let name = basename(path)
+    let title = stem(name)
+    let _ = w.add_fields([
+        FieldText { name: "title", value: title },
+        FieldText { name: "body", value: text },
+        FieldText { name: "path", value: path.clone() },
+    ])
+    1
+}
+
+fn parse_f64_flag(s: str, flag: str) -> f64 fails { Error } {
+    std.num.parse_f64(s) catch {
+        std.Malformed { .. } => fail Error { message: "invalid value for $flag: '$s'" },
+    }
+}
+
+fn parse_u64_flag(s: str, flag: str) -> u64 fails { Error } {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fail Error { message: "invalid value for $flag: '$s'" },
+        std.Overflow { .. } => fail Error { message: "invalid value for $flag: '$s'" },
+    }
+}
+
+fn cmd_index(args: Vec<str>, fresh: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let dir: str = ""
+    let files: Vec<str> = []
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--k1" && i + 1 < args.len() {
+            k1 = parse_f64_flag(args[i + 1], "--k1") catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 2 } }
+            i += 2
+        } else if a == "--b" && i + 1 < args.len() {
+            b = parse_f64_flag(args[i + 1], "--b") catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 2 } }
+            i += 2
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("bsearch: unknown option '$a'")
+            return 2
+        } else if dir.is_empty() {
+            dir = a.clone()
+            i += 1
+        } else {
+            files.push(a.clone())
+            i += 1
+        }
+    }
+    if dir.is_empty() || files.is_empty() {
+        std.sys.Stdio.eprintln("bsearch: usage: bsearch ${if fresh { "index" } else { "add" }} <dir> <files...>")
+        return 2
+    }
+    if k1 <= 0.0 || b < 0.0 || b > 1.0 {
+        std.sys.Stdio.eprintln("bsearch: k1 must be > 0 and b must be in [0, 1]")
+        return 2
+    }
+    let cfg = IndexConfig { k1, b }
+    let timer = std.time.Timer.start()
+    let w = if fresh {
+        IndexWriter.create(dir, cfg) catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 1 } }
+    } else {
+        IndexWriter.open(dir, cfg) catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 1 } }
+    }
+    let paths: Vec<str> = []
+    for f in files {
+        let _ = collect_files(f, mut paths) catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 1 } }
+    }
+    let added: u64 = 0
+    let skipped: u64 = 0
+    for p in paths {
+        let n = index_one(mut w, p) catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 1 } }
+        if n > 0 {
+            added += 1
+        } else {
+            skipped += 1
+        }
+    }
+    let seg = w.commit() catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 1 } }
+    let ms: u64 = timer.elapsed_ns() / 1_000_000
+    let idx = Index.open(dir) catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 1 } }
+    let inf = idx.info()
+    let line = "indexed ${added} documents (${skipped} skipped) into '$dir' in ${ms} ms: ${inf.docs} docs, ${inf.segments} segments, ${inf.terms} terms, ${inf.tokens} tokens, ${inf.size_bytes} bytes (segment ${seg})\n"
+    std.sys.Stdio.write_out(line) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn snippet(body: str, terms: Vec<str>, before: u64, after: u64) -> str {
+    let toks = tokenize(body)
+    let hit: u64 = 0
+    let found: bool = false
+    for t in toks {
+        for q in terms {
+            if t.text == q {
+                hit = t.start.to_u64()
+                found = true
+                break
+            }
+        }
+        if found {
+            break
+        }
+    }
+    if !found {
+        let lim: u64 = if body.len() > before + after { before + after } else { body.len() }
+        let end: u64 = body.floor_char_boundary(lim)
+        let s = body[0..end].clone()
+        if end < body.len() {
+            s.push("...")
+        }
+        return s
+    }
+    let start: u64 = body.floor_char_boundary(if hit > before { hit - before } else { 0 })
+    let stop_raw: u64 = hit + after
+    let stop: u64 = body.floor_char_boundary(if stop_raw < body.len() { stop_raw } else { body.len() })
+    let out = ""
+    if start > 0 {
+        out.push("...")
+    }
+    out.push(body[start..stop])
+    if stop < body.len() {
+        out.push("...")
+    }
+    out
+}
+
+fn doc_field(doc: std.json.Value, key: str) -> str {
+    let v = doc.get_view(key) ?? return ""
+    v.as_str() ?? ""
+}
+
+fn cmd_search(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let dir: str = ""
+    let query: str = ""
+    let limit: u64 = 10
+    let offset: u64 = 0
+    let json: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            json = true
+            i += 1
+        } else if a == "--limit" && i + 1 < args.len() {
+            limit = parse_u64_flag(args[i + 1], "--limit") catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 2 } }
+            i += 2
+        } else if a == "--offset" && i + 1 < args.len() {
+            offset = parse_u64_flag(args[i + 1], "--offset") catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 2 } }
+            i += 2
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("bsearch: unknown option '$a'")
+            return 2
+        } else if dir.is_empty() {
+            dir = a.clone()
+            i += 1
+        } else if query.is_empty() {
+            query = a.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("bsearch: unexpected argument '$a'")
+            return 2
+        }
+    }
+    if dir.is_empty() {
+        std.sys.Stdio.eprintln("bsearch: usage: bsearch search <dir> \"query\" [--limit N] [--offset N] [--json]")
+        return 2
+    }
+    let idx = Index.open(dir) catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 1 } }
+    let timer = std.time.Timer.start()
+    let res = search_index(idx, query, SearchOptions { limit, offset }) catch {
+        Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 1 },
+    }
+    let us: u64 = timer.elapsed_ns() / 1000
+    let terms = tokenize_query(query)
+    if json {
+        let hits: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for h in res.hits {
+            let doc = idx.doc_value(h.doc) ?? .Null
+            let o = std.json.object()
+            let idv: std.json.Value = .Null
+            if doc.get_view("id") is .Some(x) {
+                idv = x.to_owned()
+            }
+            o.push("id", idv)
+            o.push("title", .Str { value: doc_field(doc, "title") })
+            o.push("path", .Str { value: doc_field(doc, "path") })
+            o.push("score", std.json.Value.from_f64(h.score))
+            o.push("snippet", .Str { value: snippet(doc_field(doc, "body"), terms, 60, 140) })
+            hits.push(o.finish())
+        }
+        let root = std.json.object()
+        root.push("query", .Str { value: query.clone() })
+        root.push("total", std.json.Value.from_u64(res.total))
+        root.push("tookUs", std.json.Value.from_u64(us))
+        root.push("hits", .List { items: hits })
+        let s = std.json.Value.encode(root.finish())
+        s.push("\n")
+        std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    let out = ""
+    if res.total == 0 {
+        out.push("no results for '$query' (${us} us)\n")
+    } else {
+        out.push("${res.total} results for '$query' (${us} us)\n")
+        let rank: u64 = offset + 1
+        for h in res.hits {
+            let doc = idx.doc_value(h.doc) ?? .Null
+            let title = doc_field(doc, "title")
+            let path = doc_field(doc, "path")
+            let score = std.text.fmt_f64_fixed(h.score, 3)
+            out.push("${rank}. ${title} (score ${score}) ${path}\n")
+            let sn = snippet(doc_field(doc, "body"), terms, 60, 140)
+            out.push("   ${sn}\n")
+            rank += 1
+        }
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir: str = ""
+    let json: bool = false
+    for a in args {
+        if a == "--json" {
+            json = true
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("bsearch: unknown option '$a'")
+            return 2
+        } else if dir.is_empty() {
+            dir = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("bsearch: unexpected argument '$a'")
+            return 2
+        }
+    }
+    if dir.is_empty() {
+        std.sys.Stdio.eprintln("bsearch: usage: bsearch info <dir> [--json]")
+        return 2
+    }
+    let idx = Index.open(dir) catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 1 } }
+    let inf = idx.info()
+    let out = ""
+    if json {
+        let fields: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for f in inf.fields {
+            fields.push(.Str { value: f.clone() })
+        }
+        let o = std.json.object()
+        o.push("dir", .Str { value: dir.clone() })
+        o.push("documents", std.json.Value.from_u64(inf.docs))
+        o.push("segments", std.json.Value.from_u64(inf.segments))
+        o.push("terms", std.json.Value.from_u64(inf.terms))
+        o.push("tokens", std.json.Value.from_u64(inf.tokens))
+        o.push("sizeBytes", std.json.Value.from_u64(inf.size_bytes))
+        o.push("k1", std.json.Value.from_f64(inf.k1))
+        o.push("b", std.json.Value.from_f64(inf.b))
+        o.push("fields", .List { items: fields })
+        out.push(std.json.Value.encode(o.finish()))
+        out.push("\n")
+    } else {
+        let fl = std.text.join(inf.fields, ", ")
+        out.push("index: $dir\n")
+        out.push("documents: ${inf.docs}\n")
+        out.push("segments: ${inf.segments}\n")
+        out.push("terms: ${inf.terms}\n")
+        out.push("tokens: ${inf.tokens}\n")
+        out.push("size_bytes: ${inf.size_bytes}\n")
+        out.push("k1: ${std.text.fmt_f64_fixed(inf.k1, 2)}\n")
+        out.push("b: ${std.text.fmt_f64_fixed(inf.b, 2)}\n")
+        out.push("fields: $fl\n")
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dir: str = ""
+    let port: u64 = 7700
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--port" && i + 1 < args.len() {
+            port = parse_u64_flag(args[i + 1], "--port") catch { Error { message } => { std.sys.Stdio.eprintln("bsearch: $message"); return 2 } }
+            i += 2
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("bsearch: unknown option '$a'")
+            return 2
+        } else if dir.is_empty() {
+            dir = a.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("bsearch: unexpected argument '$a'")
+            return 2
+        }
+    }
+    if dir.is_empty() || port == 0 || port > 65535 {
+        std.sys.Stdio.eprintln("bsearch: usage: bsearch serve <dir> [--port 7700]")
+        return 2
+    }
+    serve_http(move dir, port.to_u16())
+}
+
+fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(usage_text())
+        return 2
+    }
+    let cmd = args[0]
+    let rest: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1
+    }
+    if cmd == "--version" || cmd == "-V" {
+        std.sys.Stdio.write_out("bsearch ${VERSION}\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        std.sys.Stdio.write_out(usage_text()) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if cmd == "index" {
+        return cmd_index(rest, true)
+    }
+    if cmd == "add" {
+        return cmd_index(rest, false)
+    }
+    if cmd == "search" {
+        return cmd_search(rest)
+    }
+    if cmd == "info" {
+        return cmd_info(rest)
+    }
+    if cmd == "serve" {
+        return cmd_serve(rest)
+    }
+    std.sys.Stdio.eprintln("bsearch: unknown command '$cmd' (try bsearch --help)")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli()
+    }
+}

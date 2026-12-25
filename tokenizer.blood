@@ -1,0 +1,101 @@
+namespace bsearch
+
+/// One token: its lowercase text, its position within the field (0-based) and its
+/// byte range in the source text.
+pub struct Token {
+    pub text: str,
+    pub pos: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Append the UTF-8 encoding of `cp` to `b`.
+pub fn push_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Tokenize `text` into lowercase word tokens with positions and byte offsets.
+///
+/// A token is a maximal run of Unicode letters, numbers and marks (categories
+/// L*, N*, M*), lowercased with the Unicode 16.0 simple lowercase table.
+/// Everything else (whitespace, punctuation, symbols) separates tokens.
+/// No stop words are removed and no accent folding or Unicode normalization is
+/// applied, so "café" (NFC) and "cafe" are different terms.
+pub fn tokenize(text: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    tokenize_into(text, mut out)
+    out
+}
+
+/// Tokenize `text`, appending to `out`.
+pub fn tokenize_into(text: str, mut out: Vec<Token>) {
+    let buf = std.bytes.Bytes.new()
+    let n: u64 = text.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let pos: u32 = 0
+    let in_tok: bool = false
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b < 128 {
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+                if !in_tok {
+                    start = i
+                    in_tok = true
+                }
+                let lc: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+                buf.push_byte(lc)
+            } else if in_tok {
+                out.push(Token { text: buf.to_str() ?? "", pos, start: start.to_u32(), end: i.to_u32() })
+                buf.clear()
+                pos += 1
+                in_tok = false
+            }
+            i += 1
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(text, i)
+            let cp: u32 = d.c
+            let w: u64 = d.len
+            if is_word_cp(cp) {
+                if !in_tok {
+                    start = i
+                    in_tok = true
+                }
+                push_cp(mut buf, lower_cp(cp))
+            } else if in_tok {
+                out.push(Token { text: buf.to_str() ?? "", pos, start: start.to_u32(), end: i.to_u32() })
+                buf.clear()
+                pos += 1
+                in_tok = false
+            }
+            i += w
+        }
+    }
+    if in_tok {
+        out.push(Token { text: buf.to_str() ?? "", pos, start: start.to_u32(), end: n.to_u32() })
+    }
+}
+
+/// Tokenize `text` into lowercase term strings (no positions or offsets).
+pub fn tokenize_query(text: str) -> Vec<str> {
+    let toks = tokenize(text)
+    let out: Vec<str> = []
+    for t in toks {
+        out.push(t.text.clone())
+    }
+    out
+}

@@ -1,0 +1,319 @@
+namespace bsearch
+
+/// A parsed query.
+///
+/// Syntax: bare terms (implicit AND), `"quoted phrases"`, `AND`, `OR`, `NOT`
+/// (also `-term`), parentheses, `field:term` / `field:"phrase"` / `field:(...)`,
+/// prefix `term*` and fuzzy `term~1` / `term~2`. Operators are uppercase only.
+pub enum Query {
+    All
+    Term { field: str, text: str }
+    Phrase { field: str, terms: Vec<str> }
+    Prefix { field: str, prefix: str }
+    Fuzzy { field: str, text: str, distance: u32 }
+    And { items: Vec<Query> }
+    Or { items: Vec<Query> }
+    Not { inner: Box<Query> }
+}
+
+struct Parser {
+    src: str,
+    pos: u64,
+    fields: Vec<str>,
+}
+
+fn skip_ws(mut p: Parser) {
+    while p.pos < p.src.len() {
+        let b: u8 = p.src.byte(p.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn peek(p: Parser) -> u8 {
+    if p.pos < p.src.len() {
+        p.src.byte(p.pos)
+    } else {
+        0
+    }
+}
+
+fn is_boundary(b: u8) -> bool {
+    b == 0 || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '(' || b == ')' || b == '"'
+}
+
+fn take_keyword(mut p: Parser, kw: str) -> bool {
+    let n: u64 = kw.len()
+    if p.pos + n > p.src.len() {
+        return false
+    }
+    if p.src[p.pos..p.pos + n] != kw {
+        return false
+    }
+    if p.pos + n < p.src.len() && !is_boundary(p.src.byte(p.pos + n)) {
+        return false
+    }
+    p.pos += n
+    true
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9') || b == '.'
+}
+
+fn field_known(fields: Vec<str>, name: str) -> bool {
+    for f in fields {
+        if f == name {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_phrase(mut p: Parser, field: str) -> Query fails { Error } {
+    p.pos += 1
+    let start: u64 = p.pos
+    while p.pos < p.src.len() && p.src.byte(p.pos) != '"' {
+        p.pos += 1
+    }
+    if p.pos >= p.src.len() {
+        fail Error { message: "unterminated phrase in query" }
+    }
+    let text: str = p.src[start..p.pos].clone()
+    p.pos += 1
+    let toks = tokenize_query(text)
+    if toks.is_empty() {
+        fail Error { message: "empty phrase in query" }
+    }
+    if toks.len() == 1 {
+        return .Term { field: field.clone(), text: toks[0].clone() }
+    }
+    .Phrase { field: field.clone(), terms: toks }
+}
+
+fn parse_word(mut p: Parser, field: str) -> Query fails { Error } {
+    let start: u64 = p.pos
+    while p.pos < p.src.len() {
+        let b: u8 = p.src.byte(p.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '(' || b == ')' || b == '"' {
+            break
+        }
+        p.pos += 1
+    }
+    let word: str = p.src[start..p.pos].clone()
+    if word.is_empty() {
+        fail Error { message: "unexpected character in query" }
+    }
+    if word.ends_with("*") {
+        let base: str = word[0..word.len() - 1].clone()
+        let toks = tokenize_query(base)
+        if toks.len() != 1 {
+            fail Error { message: "prefix query needs a single word" }
+        }
+        return .Prefix { field: field.clone(), prefix: toks[0].clone() }
+    }
+    if word.contains("~") {
+        let tilde: u64 = word.find("~") ?? 0
+        let base: str = word[0..tilde].clone()
+        let ds: str = word[tilde + 1..word.len()].clone()
+        let dist: u64 = if ds.is_empty() {
+            1
+        } else {
+            std.num.parse_u64(ds) catch {
+                std.Malformed { .. } => fail Error { message: "invalid fuzzy distance '$ds'" },
+                std.Overflow { .. } => fail Error { message: "invalid fuzzy distance '$ds'" },
+            }
+        }
+        if dist > 2 {
+            fail Error { message: "fuzzy distance must be 0, 1 or 2" }
+        }
+        let toks = tokenize_query(base)
+        if toks.len() != 1 {
+            fail Error { message: "fuzzy query needs a single word" }
+        }
+        return .Fuzzy { field: field.clone(), text: toks[0].clone(), distance: dist.to_u32() }
+    }
+    let toks = tokenize_query(word)
+    if toks.is_empty() {
+        fail Error { message: "term '$word' has no searchable characters" }
+    }
+    if toks.len() == 1 {
+        return .Term { field: field.clone(), text: toks[0].clone() }
+    }
+    let items: Vec<Query> = []
+    for t in toks {
+        items.push(.Term { field: field.clone(), text: t.clone() })
+    }
+    .And { items }
+}
+
+fn parse_primary(mut p: Parser) -> Query fails { Error } {
+    skip_ws(mut p)
+    if p.pos >= p.src.len() {
+        fail Error { message: "unexpected end of query" }
+    }
+    let c: u8 = p.src.byte(p.pos)
+    if c == '(' {
+        p.pos += 1
+        skip_ws(mut p)
+        if peek(p) == ')' {
+            fail Error { message: "empty parentheses in query" }
+        }
+        let q = parse_or(mut p)?
+        skip_ws(mut p)
+        if peek(p) != ')' {
+            fail Error { message: "missing ')' in query" }
+        }
+        p.pos += 1
+        return q
+    }
+    if c == ')' {
+        fail Error { message: "unexpected ')' in query" }
+    }
+    if c == '"' {
+        return parse_phrase(mut p, "")?
+    }
+    let save_kw: u64 = p.pos
+    if take_keyword(mut p, "AND") || take_keyword(mut p, "OR") {
+        fail Error { message: "unexpected operator in query" }
+    }
+    p.pos = save_kw
+    if is_ident_start(c) {
+        let j: u64 = p.pos
+        while j < p.src.len() && is_ident_char(p.src.byte(j)) {
+            j += 1
+        }
+        if j < p.src.len() && p.src.byte(j) == ':' {
+            let name: str = p.src[p.pos..j].clone()
+            if !field_known(p.fields, name) {
+                fail Error { message: "unknown field '$name' in query" }
+            }
+            p.pos = j + 1
+            if peek(p) == '"' {
+                return parse_phrase(mut p, name)?
+            }
+            if peek(p) == '(' {
+                p.pos += 1
+                skip_ws(mut p)
+                if peek(p) == ')' {
+                    fail Error { message: "empty parentheses in query" }
+                }
+                let q = parse_or(mut p)?
+                skip_ws(mut p)
+                if peek(p) != ')' {
+                    fail Error { message: "missing ')' in query" }
+                }
+                p.pos += 1
+                return apply_field(move q, name)
+            }
+            return parse_word(mut p, name)?
+        }
+    }
+    parse_word(mut p, "")?
+}
+
+fn parse_not(mut p: Parser) -> Query fails { Error } {
+    skip_ws(mut p)
+    if take_keyword(mut p, "NOT") {
+        skip_ws(mut p)
+        if p.pos >= p.src.len() || peek(p) == ')' {
+            fail Error { message: "NOT needs an operand" }
+        }
+        let inner = parse_not(mut p)?
+        return .Not { inner: Box.new(inner) }
+    }
+    if peek(p) == '-' {
+        p.pos += 1
+        skip_ws(mut p)
+        if p.pos >= p.src.len() || peek(p) == ')' {
+            fail Error { message: "NOT needs an operand" }
+        }
+        let inner = parse_not(mut p)?
+        return .Not { inner: Box.new(inner) }
+    }
+    parse_primary(mut p)?
+}
+
+fn parse_and(mut p: Parser) -> Query fails { Error } {
+    let items: Vec<Query> = []
+    items.push(parse_not(mut p)?)
+    loop {
+        skip_ws(mut p)
+        if p.pos >= p.src.len() || peek(p) == ')' {
+            break
+        }
+        let save: u64 = p.pos
+        if take_keyword(mut p, "OR") {
+            p.pos = save
+            break
+        }
+        if take_keyword(mut p, "AND") {
+            skip_ws(mut p)
+            if p.pos >= p.src.len() || peek(p) == ')' {
+                fail Error { message: "AND needs a right operand" }
+            }
+            items.push(parse_not(mut p)?)
+        } else {
+            items.push(parse_not(mut p)?)
+        }
+    }
+    if items.len() == 1 {
+        return items.pop() ?? .All
+    }
+    .And { items }
+}
+
+fn parse_or(mut p: Parser) -> Query fails { Error } {
+    let items: Vec<Query> = []
+    items.push(parse_and(mut p)?)
+    loop {
+        skip_ws(mut p)
+        if !take_keyword(mut p, "OR") {
+            break
+        }
+        skip_ws(mut p)
+        if p.pos >= p.src.len() || peek(p) == ')' {
+            fail Error { message: "OR needs a right operand" }
+        }
+        items.push(parse_and(mut p)?)
+    }
+    if items.len() == 1 {
+        return items.pop() ?? .All
+    }
+    .Or { items }
+}
+
+fn apply_field(move q: Query, field: str) -> Query {
+    match move q {
+        .All => .All,
+        .Term { field: f, text } => if f.is_empty() { .Term { field: field.clone(), text } } else { .Term { field: f, text } },
+        .Phrase { field: f, terms } => if f.is_empty() { .Phrase { field: field.clone(), terms } } else { .Phrase { field: f, terms } },
+        .Prefix { field: f, prefix } => if f.is_empty() { .Prefix { field: field.clone(), prefix } } else { .Prefix { field: f, prefix } },
+        .Fuzzy { field: f, text, distance } => if f.is_empty() { .Fuzzy { field: field.clone(), text, distance } } else { .Fuzzy { field: f, text, distance } },
+        .And { items } => .And { items: items.map { it => apply_field(it.clone(), field) } },
+        .Or { items } => .Or { items: items.map { it => apply_field(it.clone(), field) } },
+        .Not { inner } => .Not { inner: Box.new(apply_field(inner.get(), field)) },
+    }
+}
+
+/// Parse a query string against the schema's field names.
+pub fn parse_query(text: str, fields: Vec<str>) -> Query fails { Error } {
+    let p = Parser { src: text.clone(), pos: 0, fields: fields.clone() }
+    skip_ws(mut p)
+    if p.pos >= p.src.len() {
+        return .All
+    }
+    let q = parse_or(mut p)?
+    skip_ws(mut p)
+    if p.pos < p.src.len() {
+        fail Error { message: "unexpected trailing characters in query" }
+    }
+    q
+}

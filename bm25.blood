@@ -1,0 +1,30 @@
+namespace bsearch
+
+/// BM25 parameters.
+@derive(Copy)
+pub struct Bm25 {
+    pub k1: f64,
+    pub b: f64,
+}
+
+/// BM25 inverse document frequency: `ln(1 + (N - df + 0.5) / (df + 0.5))`.
+pub fn idf(df: u64, n_docs: u64) -> f64 {
+    let d: f64 = df.to_f64()
+    let n: f64 = n_docs.to_f64()
+    let ratio: f64 = (n - d + 0.5) / (d + 0.5)
+    (1.0 + ratio).ln()
+}
+
+/// BM25 term score for a document with term frequency `tf` and length `dl`
+/// against `n_docs` documents of average length `avgdl`.
+pub fn bm25_score(bm: Bm25, tf: f64, df: u64, dl: f64, avgdl: f64, n_docs: u64) -> f64 {
+    if tf <= 0.0 || df == 0 || n_docs == 0 || avgdl <= 0.0 {
+        return 0.0
+    }
+    let norm: f64 = 1.0 - bm.b + bm.b * (dl / avgdl)
+    let denom: f64 = tf + bm.k1 * norm
+    if denom <= 0.0 {
+        return 0.0
+    }
+    idf(df, n_docs) * (tf * (bm.k1 + 1.0)) / denom
+}
