@@ -106,13 +106,31 @@ A bare word that tokenizes to several terms (for example `foo-bar` or `don't`) b
 
 ## Library
 
-Add the package to a Blood project:
+Add the package to a Blood project. bsearch depends on `http` (for the HTTP server), and Blood grants external packages no capabilities by default, so first add the grants `blood pkg add` prints for bsearch's transitive dependencies to `package.blood`:
 
-```sh
-blood pkg add github:Markgatcha/bsearch@v0.1.0 --caps Fs,Stdio,Env,Clock,Net,Process,Random,Scheduler
+```blood
+Package {
+    name: "consumer"
+    version: "0.1.0"
+    entry: "consumer.main"
+    toolchain: "0.0.22"
+    grants: [
+        Grant { via: ["bsearch", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["bsearch", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["bsearch", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["bsearch", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
 ```
 
-Blood grants external packages no capabilities by default. The library needs `.Fs` (and `.Clock` for `search` timing helpers in the CLI); the package also ships the CLI and the HTTP server, which need the full set above, so the dependency is granted all of them.
+Then add the dependency with the capabilities your code uses — `.Fs` for the index (`open`, `create`, `commit`, `info`), plus `.Stdio`, `.Net`, `.Clock` if you call `bsearch.serve_http`:
+
+```sh
+blood pkg add github:Markgatcha/bsearch@v0.1.0 --caps Fs
+blood pkg lock
+```
+
+(`--caps Fs,Stdio,Net,Clock` when you also call `serve_http`; `search_index` and the query/scoring functions need no capabilities.)
 
 Then call the `bsearch` namespace directly (no import statement):
 
